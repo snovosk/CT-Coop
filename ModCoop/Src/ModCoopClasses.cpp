@@ -31,6 +31,8 @@ FNativeEntry<UCoopNative> UCoopNative::StaticNativeMap[] = {
 	MAP_NATIVE(RemapSavedLevel,0)
 	MAP_NATIVE(ModPackageGuid,0)
 	MAP_NATIVE(SetVisorHUD,0)
+	MAP_NATIVE(SpawnPriorityTargetEffect,0)
+	MAP_NATIVE(CancelReviveOrders,0)
 	MAP_NATIVE(FixLoadedLevelURL,0)
 	MAP_NATIVE(SetDebugStep,0)
 	MAP_NATIVE(LogSystemInfo,0)
@@ -38,6 +40,19 @@ FNativeEntry<UCoopNative> UCoopNative::StaticNativeMap[] = {
 	MAP_NATIVE(ReadRelayStatus,0)
 	MAP_NATIVE(GetHostAddresses,0)
 	MAP_NATIVE(GetPublicAddress,0)
+	MAP_NATIVE(InstallProxyReceiver,0)
+	MAP_NATIVE(ReadProxyMovement,0)
+	MAP_NATIVE(SetProxyRenderFacing,0)
+	MAP_NATIVE(UpdateProxyLocomotion,0)
+	MAP_NATIVE(ReadCombatPose,0)
+	MAP_NATIVE(BeginCombatPose,0)
+	MAP_NATIVE(EndCombatPose,0)
+	MAP_NATIVE(HasCompletedFrameCapture,0)
+	MAP_NATIVE(CombatName,0)
+	MAP_NATIVE(CanSendCombatFrame,0)
+	MAP_NATIVE(SetCoopConnectionRate,0)
+	MAP_NATIVE(PackCombatWire,0)
+	MAP_NATIVE(UnpackCombatWire,0)
 	{NULL,NULL}
 };
 LINK_NATIVES(UCoopNative);

@@ -7,7 +7,7 @@ class CoopTurretFire extends Object;
  *   above the barrel and missed what the crosshair was on (GEO_03C, GEO_04A, session 2026-11-01). The ray of the crosshair is built
  *   like the client's view (CoopPlayer.PlayerManningTurret), not from the turret's camera bone: the client looks from elsewhere (73
  *   units higher on the gunship cannon) and the fire animation rocks the bones. One instance per CalculateFire
- *   function (Weapon, EWebTurret, GunshipTurret, MissileTurret, ATTEWalkerTurret; WookieeTurret fires in its own TurretFire).
+ *   function (Weapon, EWebTurret, GunshipTurret, MissileTurret, ATTEWalkerTurret, HeavyTurret, GeoTurret; WookieeTurret fires in its own TurretFire).
  * Entry points: Init (CoopExtension.Init), TurretCalculateFire (replaces CalculateFire, server).
  * Logging: none per shot (the test `turret` logs the projectiles and the target's health).
  * State: Override (the hook of this function).
@@ -30,6 +30,7 @@ function TurretCalculateFire()
 	local Weapon W;
 	local Pawn P;
 	local Turret T;
+	local Actor HitActor;
 	local vector Start, CameraLocation, End, HitLocation, HitNormal;
 	local rotator Aim;
 	local int Range;
@@ -47,8 +48,7 @@ function TurretCalculateFire()
 	}
 
 	Start = T.GetMuzzleLocation();
-	CameraLocation = T.Location + P.EyePosition();
-	CameraLocation.Z += T.TurretHeight;
+	CameraLocation = CoopPlayer(P.Controller).ServerTurretCamera(T, P);
 	Range = W.AmmoType.Range;
 
 	if(Range <= 0)
@@ -57,8 +57,13 @@ function TurretCalculateFire()
 	End = CameraLocation + vector(class'CoopPlayer'.static.TurretView(T, T.Yaw, T.Pitch)) * Range;
 
 	// Trace ignores the gunner, the turret of a player has no collision
-	if(P.Trace(HitLocation, HitNormal, End, CameraLocation, true) != None)
+	HitActor = P.Trace(HitLocation, HitNormal, End, CameraLocation, true);
+
+	if(HitActor != None)
 		End = HitLocation;
+
+	if(CoopGame(P.Level.Game) != None && CoopGame(P.Level.Game).TestAction ~= "finalturrets")
+		Log("CoopTest: finalturrets: shot " $ P $ " hit " $ HitActor $ " start " $ Start $ " end " $ End $ " camera " $ CameraLocation $ " yaw " $ T.Yaw $ " pitch " $ T.Pitch);
 
 	Aim = rotator(End - Start);
 	W.AmmoType.DoFire(Start, Aim);

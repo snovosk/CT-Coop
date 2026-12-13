@@ -49,6 +49,8 @@ simulated function PostRender(Canvas C)
 	// In the visor the icons are drawn with the helmet's own (DrawVisorSquad), here only without it
 	if(InStr(VisorResult, "call on") == -1 && CanDrawSquad())
 		DrawCoopSquad(C, false);
+	DrawRecoveryFailure(C);
+	C.Flush();
 }
 
 simulated function bool CanDrawSquad()
@@ -64,6 +66,35 @@ simulated event DrawVisorSquad(Canvas C)
 {
 	if(CanDrawSquad())
 		DrawCoopSquad(C, true);
+}
+
+simulated function DrawRecoveryFailure(Canvas C)
+{
+	local CoopPlayer CP;
+	local Font OldFont;
+	local float XL, YL;
+
+	CP = CoopPlayer(PlayerOwner);
+	if(CP == None || CP.RecoveryFailureTitle == "" || Level.TimeSeconds >= CP.RecoveryFailureUntil)
+		return;
+	OldFont = C.Font;
+	C.Style = ERenderStyle.STY_Alpha;
+	C.SetDrawColor(255, 48, 36, 255);
+	C.Font = Font(DynamicLoadObject("OrbitFonts.OrbitBold24", class'Font'));
+	if(C.Font != None)
+	{
+		C.TextSize(CP.RecoveryFailureTitle, XL, YL);
+		C.SetPos((C.ClipX - XL) * 0.5, C.ClipY * 0.22);
+		C.DrawText(CP.RecoveryFailureTitle);
+	}
+	C.Font = Font(DynamicLoadObject("OrbitFonts.OrbitBold18", class'Font'));
+	if(C.Font != None)
+	{
+		C.TextSize(CP.RecoveryFailureDetail, XL, YL);
+		C.SetPos((C.ClipX - XL) * 0.5, C.ClipY * 0.30);
+		C.DrawText(CP.RecoveryFailureDetail);
+	}
+	C.Font = OldFont;
 }
 
 simulated function DrawCoopSquad(Canvas C, bool bVisor)

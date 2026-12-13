@@ -4,8 +4,8 @@
  * Entry points: run by hand while a test runs, see TESTING.md. -WaitLog with -WaitFor starts the burst when a marker appears in a log.
  * Logging: prints the folder it wrote to.
  * State: none. Files go to -OutDir, by default a folder in %TEMP%, never into the repository.
- * Known limitations: copies the screen, so a window that something else covers is skipped with a warning, otherwise the frame would show the other window.
- *   Only the center of the window is checked. RunTest doesn't arrange the windows, CoopTest.bat does.
+ * Known limitations: copies the screen, so a covered window is skipped unless -DrawCovered uses PrintWindow without activation, or -Front brings it forward.
+ *   Only the center of the window is checked. RunTest without -Grid doesn't arrange the windows, CoopTest.bat always does.
 #>
 param(
 	[int]$Count = 1,
@@ -13,6 +13,7 @@ param(
 	[string]$WaitLog = "",
 	[string]$WaitFor = "",
 	[switch]$Front,     # Bring each game window to the front first; one still covered is drawn by itself (PrintWindow). Without it a covered window is skipped
+	[switch]$DrawCovered, # Draw a covered window through PrintWindow without activating it or disturbing mouse input
 	[int]$WaitSeconds = 120,
 	[string]$OutDir = (Join-Path $env:TEMP ("CoopShots-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
 )
@@ -76,7 +77,7 @@ for($Frame = 1; $Frame -le $Count; ++$Frame)
 		$Center.Y = [int](($Rect.Top + $Rect.Bottom) / 2)
 		$Covered = [CoopShotWin]::GetAncestor([CoopShotWin]::WindowFromPoint($Center), 2) -ne $Proc.MainWindowHandle # 2: GA_ROOT
 
-		if($Covered -and !$Front)
+		if($Covered -and !$Front -and !$DrawCovered)
 		{
 			Write-Warning "Window $Window is covered by another window, skipped"
 			continue

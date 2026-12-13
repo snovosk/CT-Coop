@@ -1,4 +1,4 @@
-class CoopPlayer extends CTPlayer;
+class CoopPlayer extends CTPlayer dependson(CoopMotionState);
 
 #exec OBJ LOAD FILE="CTGame.u"
 #exec OBJ LOAD FILE="CTCharacters.u"
@@ -6,12 +6,25 @@ class CoopPlayer extends CTPlayer;
 /*
  * CoopPlayer
  * Player controller for coop games. The host (the player sitting in front of the listen server) behaves like in single player.
- * Clients control a CoopCommando that is not part of the squad, respawn next to the host and never load save games themselves.
+ * Clients control a CoopCommando that is not part of the squad, take over assigned members and never load save games themselves.
  */
 
 var float IncapacitatedTime; // Server only: Level.TimeSeconds when the client pawn got incapacitated, zero if not incapacitated
 var float DeadTime;          // Server only: Level.TimeSeconds when the client died, zero if alive
+var bool bHadGameplayPawn;   // Server only: distinguishes a genuine death from initial spawn retries
+var string RecoveryFailureTitle;
+var string RecoveryFailureDetail;
+var float RecoveryFailureUntil;
 var float NextDebugLogTime;
+var CoopNetProbe NetProbe; // Always-on network observation only, see CoopNetProbe
+var Actor ClientCommandedEnemy; // Client: host squad's priority target, used by native target HUD
+var Actor SentCommandedEnemy;   // Server: last value sent through ClientCoopCommandedEnemy
+var float NextCommandedEnemySend;
+var CoopTargetSquad PriorityTargetSquad; // Client draw scope only, never the host's AI squad
+var Squad PrioritySavedSquad;
+var Pawn PriorityRenderPawn;
+var bool bPriorityTargetHUD;
+var bool bPriorityHUDLogged;
 var float FarFromHostTime;   // Server only: Level.TimeSeconds since when the client is too far away from the host
 var float LastTeleportRequest;
 var float SpawnWaitStart;    // Server only: Level.TimeSeconds when the client started waiting for the host to be free
@@ -39,6 +52,15 @@ var float       TakeoverArc;          // Height of the flight's arc; none from t
 var bool        bCoopHUDHidden, bWasHUDHidden, bWasHelmetDrawn; // See SetCoopHUDHidden
 var Pawn        VisionModePawn;       // Local player: the pawn put in its default vision mode (CheckVisionMode)
 var Pawn        WatchedMember;
+var vector      EpilogueCameraLocation; // Client: native host camera offset from the gunship's cloneAttach1 bone
+var bool        bEpilogueCameraLocationValid;
+var vector      EpilogueNativeLocation; // Host: camera of the original briefing before any coop override
+var rotator     EpilogueNativeRotation;
+var actor       EpilogueNativeViewActor;
+var float       EpilogueNativeFOV;
+var rotator     EpilogueInitialRotation; // Client: held until the first mouse input, then free look
+var bool        bEpilogueSyncView;
+var float       EpilogueFadeInTime;     // Server: when the initial replication settle fade-in is sent
 var Pawn        WatchHiddenPawn;      // Client only: watched squad member hidden while its scene is seen through its eyes (see PlayerCalcView)
 var array<Actor> WatchHiddenActors;
 var vector      WatchCameraLocation;
@@ -57,19 +79,16 @@ var float       NextServerBlockLog;
 var Pawn        EyeFixedPawn;
 var float       NextStatusLog;        // Client only: see LogClientStatus         // Client only: see FixEyeHeight
 var float       TakeoverTime;    // Server only: Level.TimeSeconds of the last takeover (see CoopGame.TakeOver)
-// See SmoothProxies
-struct SmoothedPawn
-{
-	var Pawn P;
-	var vector LastLocation;
-	var vector LastVelocity;
-	var vector Offset;
-	var vector BasePrePivot;
-	var vector UpdateLocation;  // Where the last update without a velocity put it
-	var float UpdateTime;
-	var float ChaseSpeed;       // Speed that brings the mesh there by the time the next update comes
-};
-var array<SmoothedPawn> SmoothedPawns;
+// Motion samples and render transforms are local to one connection and map.
+var transient array<CoopProxyTrack> ProxyTracks;
+var transient CoopMotionClock SnapshotClock;
+var transient CoopMotionSender SnapshotSender;
+var transient CoopCombatDictionary CombatDictionary;
+var transient int LastCombatPacketBytes, RequestedCoopNetRate;
+var transient float NextConnectionRateCheck, PresentationDelta;
+var transient float NextProxyDiscovery, NextMotionInterest;
+var transient int MotionInterestCursor;
+var bool bDisableExtrapolation, bDisablePresentation, bUseMotionCurves;
 var vector      BlockCheckLocation;   // Client only: see CheckBlocked
 var float       BlockCheckTime;
 var float       NextBlockLog;
@@ -99,6 +118,8 @@ var float       ServerStuckFireStart; // Server only: see CoopGame.CheckServerSt
 var int         TurretYaw, TurretPitch;     // Client: the aim of the turret it mans (see state PlayerManningTurret)
 var Pawn        TurretPawn;               // Client: the pawn that manned the turret (see CheckTurretPawn)
 var int         SentTurretYaw, SentTurretPitch;
+var vector      ClientTurretCamera, SentTurretCamera; // Client aim authority; server keeps the last camera received with the angles
+var bool        bClientTurretCamera;       // Server: ClientTurretCamera is valid, otherwise use the old pawn-derived camera
 var float       NextTurretSend, NextTurretLog;
 var string      LastWeaponTrace;
 var int         LobbyMember;               // Server: the member picked in the lobby (1-3, see CoopLobby)
@@ -115,9 +136,6 @@ var float       NextJumpLog;
 var vector      JumpCamera;
 var float       JumpCameraMax;
 var Weapon      ServerHands;               // See ParkServerHands
-var MarkerIconActor WatchIcon;              // Test only: see the client command WatchIcon
-var bool        bIconWatchHidden;
-var float       WatchAlpha;
 var bool        bSwitchWeaponCall;         // A weapon key (SwitchWeapon) is being handled, see ForceWeaponSwitch
 var Weapon      LastHeldWeapon;            // Client: the rifle or pistol held before the hands, see FixHandSignalWeapon
 var CoopAnimController AnimController;     // Client: see ClientCoopScriptAnim
@@ -130,6 +148,8 @@ var bool        bQuietWeaponSet, bQuietEnding; // Client: see ClientCoopWeaponsQ
 var class<Weapon> QuietWeaponClass;
 var float       QuietWeaponEnd;
 var ScriptedController LocalActionController; // Client: runs the host's script actions (see CoopActionForward)
+var array<string> PendingGunshipActions;      // Client: attachment actions waiting for the replicated gunship
+var array<ScriptedAction> GunshipAttachments; // Client: original attachment actions to preserve during the briefing
 var bool        bMusicSent;    // Server: the music of the level was sent after joining (see CoopGame.SendLastMusic)
 var float       LoginTime;     // Server: when the client logged in to this level (see CoopGame.PostLogin)
 var bool        bTriggersSent; // Server: the emitters triggered before joining were triggered (see CoopGame.SendLastTriggers)
@@ -168,17 +188,25 @@ const SPACE_WALK_FOLLOW_RATE = 8.0;         // Share of the distance to the targ
 replication
 {
 	reliable if(Role == ROLE_Authority)
-		ClientCoopMessage, ClientCoopPawnRevived, ClientCoopSetIncapacitated, ClientCoopSetIdleState, ClientCoopSetPanelState, ClientCoopTakeoverCamera, ClientCoopSetActorCollision;
-	reliable if(Role == ROLE_Authority)
-		ClientCoopDumpProps, ClientCoopObjectiveTracker, ClientCoopBlinkHUD, ClientCoopShakeView, ClientCoopScreenFade, ClientCoopCriticalMessage, ClientCoopSetObjectives, ClientCoopTestLag, ClientCoopTestCommand, ClientCoopProbe, ClientCoopSetWatchFocus, ClientCoopSetCollisionByTag, ClientCoopSetHiddenByTag, ClientCoopSetMarkerState, ClientCoopManTurret, ClientCoopLeaveTurret, ClientCoopScriptAnim, ClientCoopEndScriptAnim, ClientCoopLiftView, ClientCoopHideRiders, ClientCoopWeaponsQuiet, ClientCoopHostWaitAnim, ClientCoopEndHostWaitAnim, ClientCoopRunAction, ClientCoopTriggerActor, ClientCoopTriggerLocal, ClientCoopTriggerMaterial, ClientCoopEndSpaceWalk, ClientCoopSetMarkerShown, ClientCoopPrepareTravel, ClientCoopMoverStop;
+		ClientCombatName;
+	reliable if(Role < ROLE_Authority)
+		ServerCoopNetRate;
 	unreliable if(Role == ROLE_Authority)
-		ClientCoopSetSquadState, ClientCoopSpawnEffect, ClientCoopSetPanelProgress, ClientCoopSetLight, ClientCoopKeepScriptAnim, ClientCoopCheckCommandos, ClientCoopSpaceWalkPos;
+		ClientCombatPair;
+	unreliable if(Role < ROLE_Authority)
+		ServerMotionInterest;
+	reliable if(Role == ROLE_Authority)
+		ClientCoopMessage, ClientCoopPawnRevived, ClientCoopSetIncapacitated, ClientCoopSetIdleState, ClientCoopSetPanelState, ClientCoopTakeoverCamera, ClientCoopSetActorCollision, ClientCoopCommandedEnemy, ClientCoopRecoveryFailure;
+	reliable if(Role == ROLE_Authority)
+		ClientCoopDumpProps, ClientCoopObjectiveTracker, ClientCoopBlinkHUD, ClientCoopShakeView, ClientCoopScreenFade, ClientCoopCriticalMessage, ClientCoopSetObjectives, ClientCoopTestLag, ClientCoopTestCommand, ClientCoopTestUsePanel, ClientCoopProbe, ClientCoopSetWatchFocus, ClientCoopEpilogueView, ClientCoopSetCollisionByTag, ClientCoopSetHiddenByTag, ClientCoopSetMarkerState, ClientCoopManTurret, ClientCoopLeaveTurret, ClientCoopScriptAnim, ClientCoopEndScriptAnim, ClientCoopLiftView, ClientCoopHideRiders, ClientCoopWeaponsQuiet, ClientCoopHostWaitAnim, ClientCoopEndHostWaitAnim, ClientCoopRunAction, ClientCoopTriggerActor, ClientCoopTriggerLocal, ClientCoopTriggerMaterial, ClientCoopEndSpaceWalk, ClientCoopSetMarkerShown, ClientCoopPrepareTravel, ClientCoopMoverStop;
+	unreliable if(Role == ROLE_Authority)
+		ClientCoopSetSquadState, ClientCoopSpawnEffect, ClientCoopSetPanelProgress, ClientCoopSetLight, ClientCoopKeepScriptAnim, ClientCoopCheckCommandos, ClientCoopSpaceWalkPos, ClientCoopEpiloguePosition, ClientCoopNetProbe, ClientCoopNetPawn;
 	reliable if(Role == ROLE_Authority)
 		ClientCoopSetActorDisplay, ClientCoopSetActorLook, ClientCoopSetPanelLinks, ClientCoopSetMarkerLink, ClientCoopLobbyState, ClientCoopKeepName;
 	reliable if(Role < ROLE_Authority)
-		ServerTeleportToHost, ServerCoopSetTarget, ServerCoopUsingItem, ServerCoopUsePanel, ServerCoopStartHandSignal, ServerCoopReady, ServerCoopWatchCameraOn, ServerCoopUseTurret, ServerCoopMapActorMissing, ServerCoopLobbyChoose, ServerCoopLobbyReady, ServerCoopLobbyLevel, ServerCoopCommandosHere;
+		ServerTeleportToHost, ServerCoopSetTarget, ServerCoopUsingItem, ServerCoopUsePanel, ServerCoopStartHandSignal, ServerCoopReady, ServerCoopWatchCameraOn, ServerCoopUseTurret, ServerCoopMapActorMissing, ServerCoopLobbyChoose, ServerCoopLobbyReady, ServerCoopLobbyLevel, ServerCoopCommandosHere, ServerCoopRequestHelp;
 	unreliable if(Role < ROLE_Authority)
-		ServerCoopTurretAim;
+		ServerCoopTurretAim, ServerCoopNetProbeAck;
 }
 
 simulated event PostNetBeginPlay()
@@ -186,6 +214,8 @@ simulated event PostNetBeginPlay()
 	local string ServerAddress;
 
 	Super.PostNetBeginPlay();
+	NetProbe = new class'CoopNetProbe';
+	NetProbe.Setup(self);
 
 	if(Level.NetMode != NM_Client)
 		return;
@@ -215,6 +245,7 @@ simulated function ClientCoopPrepareTravel(string MapName)
 	if(Level.NetMode != NM_Client)
 		return;
 
+	ClearProxyBuffers();
 	class'CoopConfig'.static.ApplyTravelTimeouts();
 	Log("ModCoop: level change, waiting for the host up to " $ class'CoopConfig'.default.TravelConnectTimeout $ " s");
 
@@ -267,6 +298,27 @@ simulated function FindLoadingInfo(string MapName, out string MenuClass, out str
 }
 
 // See CoopConfig.NetClientRate. The server limits it to its own setting. Not saved to the config.
+function ServerCoopNetRate(int DesiredRate)
+{
+	RequestedCoopNetRate = Clamp(DesiredRate, 5000, Max(5000, class'CoopConfig'.default.NetClientRate));
+	NextConnectionRateCheck = 0;
+	EnsureCoopConnectionRate();
+}
+
+function EnsureCoopConnectionRate()
+{
+	local int Rate;
+
+	if(Level.NetMode == NM_Client || Level.TimeSeconds < NextConnectionRateCheck)
+		return;
+
+	NextConnectionRateCheck = Level.TimeSeconds + 1;
+	Rate = RequestedCoopNetRate;
+	if(Rate == 0)
+		Rate = class'CoopConfig'.default.NetClientRate;
+	class'CoopNative'.static.SetCoopConnectionRate(self, Clamp(Rate, 5000, Max(5000, class'CoopConfig'.default.NetClientRate)));
+}
+
 simulated function SetCoopNetSpeed()
 {
 	local string CommandLine;
@@ -279,6 +331,8 @@ simulated function SetCoopNetSpeed()
 	// SetNetSpeed is limited by MaxClientRate of the client's own net driver (10000 in System.ini)
 	class'CoopNative'.static.SetNetRates(class'CoopConfig'.default.NetClientRate, class'CoopConfig'.default.NetTickRate);
 	SetNetSpeed(class'CoopConfig'.default.NetClientRate);
+	if(Level.NetMode == NM_Client)
+		ServerCoopNetRate(class'CoopConfig'.default.NetClientRate);
 	Log("ModCoop: Net speed is now " $ Player.CurrentNetSpeed);
 
 	// Tests on one PC: simulate an internet connection (-CoopPktLag=<ms>)
@@ -287,7 +341,7 @@ simulated function SetCoopNetSpeed()
 	if(InStr(Caps(CommandLine), "-COOPPKTLAG=") != -1)
 	{
 		Lag = int(Mid(CommandLine, InStr(Caps(CommandLine), "-COOPPKTLAG=") + 12));
-		Log("ModCoop: Simulating lag " $ Lag $ ": " $ ConsoleCommand("PKTLAG " $ Lag) $ " / " $ ConsoleCommand("PKTLAGVARIANCE " $ (Lag / 3)));
+		Log("ModCoop: Simulating lag " $ Lag $ ": " $ ConsoleCommand("PKTLAG=" $ Lag) $ " / " $ ConsoleCommand("PKTLAGVARIANCE=" $ (Lag / 3)));
 	}
 }
 
@@ -297,9 +351,9 @@ simulated function SetCoopNetSpeed()
  * client's own copy, deleted when the map loaded: the client's turret had no marker and the marker no anchor, the client never saw
  * that the turret can be used (session 2026-11-01). See CoopGame.SendMapActorTo.
  */
-simulated function ClientCoopSetMarkerLink(int Index, Actor A, SquadMarker Marker, NavigationPoint Nav0, NavigationPoint Nav1)
+simulated function ClientCoopSetMarkerLink(int Index, Actor A, SquadMarker Marker, NavigationPoint Nav0, NavigationPoint Nav1, optional bool bPreserveAnchor, optional bool bExpectMarker)
 {
-	if(A == None)
+	if(A == None || (bExpectMarker && Marker == None))
 	{
 		ServerCoopMapActorMissing(Index);
 		return;
@@ -311,10 +365,14 @@ simulated function ClientCoopSetMarkerLink(int Index, Actor A, SquadMarker Marke
 	if(Marker != None)
 	{
 		A.SquadMarker = Marker;
-		Marker.Anchor = A;
 
-		if(Marker.Actors.Length > 0 && Marker.Actors[0] == None)
-			Marker.Actors[0] = A;
+		if(!bPreserveAnchor)
+		{
+			Marker.Anchor = A;
+
+			if(Marker.Actors.Length > 0 && Marker.Actors[0] == None)
+				Marker.Actors[0] = A;
+		}
 	}
 
 	// The places to stand at the turret are links of the map too
@@ -376,6 +434,26 @@ function ServerCoopWatchCameraOn(Pawn P)
 	Log("CoopGame: " $ PlayerReplicationInfo.PlayerName $ " has the scene camera on " $ P $ " (watching " $ WatchedMember $ ")");
 }
 
+simulated function ClientCoopCommandedEnemy(Actor NewTarget)
+{
+	local class<Emitter> EffectClass;
+
+	if(Level.NetMode != NM_Client || ClientCommandedEnemy == NewTarget)
+		return;
+
+	ClientCommandedEnemy = NewTarget;
+	bPriorityHUDLogged = false;
+	if(NewTarget != None)
+	{
+		// SetStance also issues AI orders; the client needs only its original visual effect.
+		EffectClass = class<Emitter>(DynamicLoadObject("CTEffects.HoloHUD_EngageEnemy", class'Class'));
+		if(Pawn(NewTarget) != None && EffectClass != None)
+			Log("CoopTargetHUD: native effect " $ class'CoopNative'.static.SpawnPriorityTargetEffect(Pawn(NewTarget), EffectClass)
+				$ " owner=" $ NewTarget $ " loc=" $ NewTarget.Location);
+	}
+	Log("ModCoop: host priority target " $ NewTarget);
+}
+
 function ServerCoopReady()
 {
 	bCoopReady = true;
@@ -383,6 +461,32 @@ function ServerCoopReady()
 
 	if(CoopGame(Level.Game) != None && CoopGame(Level.Game).bWaitingForClients)
 		CoopGame(Level.Game).CheckClientsArrived();
+}
+
+// Client, unreliable: sequence gaps measure downstream loss. A host probe opts this client into the same diagnostics.
+simulated function ClientCoopNetProbe(int Sequence, float SentRealTime, float ServerLevelTime)
+{
+	if(NetProbe != None)
+		NetProbe.ReceiveProbe(Sequence, SentRealTime, ServerLevelTime);
+}
+
+// Server, unreliable: the returned host timestamp makes RTT independent of the two machines' clocks.
+function ServerCoopNetProbeAck(int Sequence, float SentRealTime, float ClientLevelTime, int ClientReceived, int ClientLost)
+{
+	if(NetProbe != None)
+		NetProbe.ReceiveAck(Sequence, SentRealTime, ClientLevelTime, ClientReceived, ClientLost);
+}
+
+// Client, unreliable: all pawns of one snapshot share its sequence and server timestamp. Missing actors are diagnostic, not spawned.
+simulated function ClientCoopNetPawn(int Sequence, int Slot, string ActorName, string ActorClass, vector ServerLocation, vector ServerPrePivot,
+	rotator ServerRotation, vector ServerVelocity, int ServerPhysics, string ServerBase, name ServerAnim,
+	float ServerFrame, int ServerIdleState, float ServerLevelTime)
+{
+	if(NetProbe != None)
+	{
+		NetProbe.ReceivePawn(Sequence, Slot, ActorName, ActorClass, ServerLocation, ServerPrePivot, ServerRotation, ServerVelocity,
+			ServerPhysics, ServerBase, ServerAnim, ServerFrame, ServerIdleState, ServerLevelTime);
+	}
 }
 
 // See CoopGame.StartAIBreach
@@ -402,6 +506,30 @@ simulated function ClientCoopSetWatchFocus(vector Focus, bool bSet)
 {
 	WatchFocus = Focus;
 	bWatchFocus = bSet;
+}
+
+simulated function ClientCoopEpilogueView(vector CameraLocation, rotator ViewRotation)
+{
+	EpilogueCameraLocation = CameraLocation;
+	bEpilogueCameraLocationValid = true;
+	EpilogueInitialRotation = ViewRotation;
+	bEpilogueSyncView = true;
+	SetRotation(ViewRotation);
+	DesiredRotation = ViewRotation;
+	Log("CoopGame: epilogue native host view, camera offset " $ CameraLocation $ ", rotation " $ ViewRotation);
+}
+
+simulated function ClientCoopEpiloguePosition(vector CameraLocation, rotator ViewRotation)
+{
+	EpilogueCameraLocation = CameraLocation;
+	bEpilogueCameraLocationValid = true;
+
+	if(bEpilogueSyncView)
+	{
+		EpilogueInitialRotation = ViewRotation;
+		SetRotation(ViewRotation);
+		DesiredRotation = ViewRotation;
+	}
 }
 
 // See CoopGame.ForwardSetHidden (same filter as ACTION_SetHidden)
@@ -575,24 +703,7 @@ simulated function KeepTurretOnBase(Turret T)
 	Log("ModCoop: " $ T $ " (" $ T.Class.Name $ ") put back on " $ B $ ": moved " $ bMoved $ " to " $ T.Location);
 }
 
-/*
- * Client: the marker of an item that the server lets this client see. The item's SquadMarker is set by the marker on the server
- * (SquadMarker.PostBeginPlay isn't simulated) and is None on a client; the marker's Anchor comes with the map.
- */
-simulated function SquadMarker ShownMarkerOf(Actor Item)
-{
-	local int i;
-
-	for(i = 0; i < ShownMarkers.Length; ++i)
-	{
-		if(ShownMarkers[i] != None && ShownMarkers[i].Anchor == Item && ShownMarkerValues[i] == 1)
-			return ShownMarkers[i];
-	}
-
-	return None;
-}
-
-// Client: the server's decision for a marker (SyncMarkerVisibility), see CoopExtension.SquadMarkerShowIcons
+// Client: the server's decision for marker-related logic (SyncMarkerVisibility). Native item icons are independent.
 simulated function bool IsMarkerShown(SquadMarker M)
 {
 	local int i;
@@ -606,22 +717,29 @@ simulated function bool IsMarkerShown(SquadMarker M)
 	return false;
 }
 
-// Test only: see WatchIcon
-simulated function WatchIconTick()
+simulated function KeepShownMarkers()
 {
-	if(WatchIcon.bHidden == bIconWatchHidden && Abs(WatchIcon.CurrentAlpha - WatchAlpha) < 0.05)
-		return;
+	local SquadMarker M;
+	local MarkerIconActor Icon;
+	local int i;
 
-	Log("CoopTest: watch " $ WatchIcon $ " hidden " $ bIconWatchHidden $ " -> " $ WatchIcon.bHidden $ ", alpha " $ WatchAlpha $ " -> " $ WatchIcon.CurrentAlpha $ ", state " $ WatchIcon.GetStateName() $ " at " $ Level.TimeSeconds);
-	bIconWatchHidden = WatchIcon.bHidden;
-	WatchAlpha = WatchIcon.CurrentAlpha;
+	for(i = 0; i < ShownMarkers.Length; ++i)
+	{
+		M = ShownMarkers[i];
+
+		if(M != None)
+			M.bHidden = true;
+	}
+
+	foreach AllActors(class'MarkerIconActor', Icon)
+		Icon.bHidden = true;
 }
 
 /*
  * Client, see CoopGame.SyncMarkerVisibility (the server owns the state). M is None if the actor isn't here yet, the full resend covers it.
  * The state of the marker is logged once so a test can tell whether bHidden really removes the icon.
  */
-simulated function ClientCoopSetMarkerShown(SquadMarker M, bool bShown, optional Actor Anchor)
+simulated function ClientCoopSetMarkerShown(SquadMarker M, bool bShown, optional Actor Anchor, optional bool bValidSetup)
 {
 	local int i, Value;
 	local string Usability;
@@ -629,14 +747,12 @@ simulated function ClientCoopSetMarkerShown(SquadMarker M, bool bShown, optional
 	if(Level.NetMode != NM_Client || M == None)
 		return;
 
-	// Markers spawned while playing (the bacta dispenser's) get their item on the server only: the client's copy had none (ShownMarkerOf)
+	// Markers spawned while playing (the bacta dispenser's) get their item on the server only: the client's copy had none (IsMarkerShown)
 	if(M.Anchor == None && Anchor != None)
 		M.Anchor = Anchor;
 
-	if(M == WatchIcon)
-		Log("CoopTest: watch: ClientCoopSetMarkerShown " $ bShown $ " at " $ Level.TimeSeconds);
-
-	M.bHidden = !bShown;
+	M.bValidSetup = bValidSetup;
+	M.bHidden = true;
 
 	for(i = 0; i < ShownMarkers.Length; ++i)
 	{
@@ -984,16 +1100,16 @@ simulated function ClientCoopSetActorLook(int Index, Actor A, name NewTag, byte 
 	if(A.Role == ROLE_Authority)
 		return;
 
+	Loc.X = X;
+	Loc.Y = Y;
+	Loc.Z = Z;
+	Rot.Pitch = Pitch;
+	Rot.Yaw = Yaw;
+	Rot.Roll = Roll;
+
 	// Replication rounds the location and the rotation, the static lighting belongs to the exact ones (only for actors that don't move)
 	if(A.Physics == PHYS_None && !A.bInterpolating)
 	{
-		Loc.X = X;
-		Loc.Y = Y;
-		Loc.Z = Z;
-		Rot.Pitch = Pitch;
-		Rot.Yaw = Yaw;
-		Rot.Roll = Roll;
-
 		if(VSize(A.Location - Loc) < 2 && VSize(A.Location - Loc) > 0.01)
 			A.SetLocation(Loc);
 
@@ -1004,6 +1120,11 @@ simulated function ClientCoopSetActorLook(int Index, Actor A, name NewTag, byte 
 	A.Tag = NewTag;
 	A.AmbientGlow = Glow;
 	A.bUnlit = bNewUnlit;
+
+	// EPILOGUE's Yoda is a hologram, not an actor to remove from rendering. The server's bHidden flag suppresses the model
+	// on a network client instead of playing the hologram material, so the visible client copy keeps the Holo_Yoda skins without it.
+	if(Left(string(Level), 9) ~= "EPILOGUE." && A.IsA('Yoda'))
+		bNewHidden = false;
 
 	// The visibility of the server: GEO_03A, the jamming device under the yellow shield is hidden by default and shown on the server
 	// only, its bHidden never reached the clients (session 2026-10-31)
@@ -1089,9 +1210,8 @@ simulated function EnsureClientTeams()
  * had no weapon until an ammo pickup switched weapons. A weapon that is down and finished its animation is brought up again.
  */
 /*
- * The host plays the single player commando which has no skin of its own: the mesh's default material is used, it was never meant
- * to be seen (the single player is only seen in first person) and looked grey and blurry to clients. The host gets the white
- * multiplayer skin, clients have the colored ones (CoopCommando).
+ * Boss uses the game's original orange Delta-38 material on the authority and every observer.
+ * CoopCommando is excluded so the other Delta members keep their own colors.
  */
 simulated function ApplyHostSkin()
 {
@@ -1102,7 +1222,7 @@ simulated function ApplyHostSkin()
 
 	foreach DynamicActors(class'PlayerCommando', P)
 	{
-		if(CoopCommando(P) == None && P != Pawn && P.Skins.Length <= 1 && (P.Skins.Length == 0 || P.Skins[0] != HostSkin))
+		if(CoopCommando(P) == None && (P.Skins.Length == 0 || P.Skins[0] != HostSkin))
 			P.Skins[0] = HostSkin;
 	}
 }
@@ -1276,108 +1396,349 @@ simulated function FixHandSignalWeapon(float DeltaTime)
  * After a takeover the server picks the current grenade while creating the inventory. The reference reached the client before the
  * grenades themselves and wasn't sent again: no grenade on the HUD and none could be thrown. Same choice as Pawn.CreateInventory.
  */
-/*
- * Between network updates a client moves other pawns by their velocity. Fast and erratic enemies (Geonosians flying and jumping
- * around) end up far from where the server has them and jump to the new position with every update: 60-130 units several times
- * per second at 50-90 ms latency. The jump is hidden by drawing the mesh at the old position (PrePivot) and moving it to the real
- * one within about a tenth of a second. Collision and hits are not affected.
- * Pawns moved by an animation (the ropes) or without physics arrive with velocity 0, 6-20 times a second (test rope with NetJump): the
- * client has nothing to move them with between updates and predicting from the last two overshoots (updates are irregular). The mesh
- * then moves at a steady speed that reaches each update's position when the next one is due: it is about one update behind.
- */
+simulated function ClearProxyBuffers()
+{
+	local int i;
+
+	EndPriorityTargetHUD();
+	if(PriorityTargetSquad != None)
+	{
+		PriorityTargetSquad.Destroy();
+		PriorityTargetSquad = None;
+	}
+	for(i = 0; i < ProxyTracks.Length; ++i)
+	{
+		if(ProxyTracks[i] != None)
+		{
+			ProxyTracks[i].Restore();
+			ProxyTracks[i].Destroy();
+		}
+	}
+	ProxyTracks.Length = 0;
+	SnapshotClock = None;
+	NextProxyDiscovery = 0;
+}
+
+event Destroyed()
+{
+	ClearProxyBuffers();
+	if(SnapshotSender != None)
+		SnapshotSender.Destroy();
+	Super.Destroyed();
+}
+
+simulated function bool CanSmoothProxy(Pawn P)
+{
+	return P != None && P != Pawn && !P.bDeleteMe && P.Role == ROLE_SimulatedProxy &&
+		P.Health > 0 && !P.bHidden && P.DrawType == DT_Mesh && !P.IsA('Turret') &&
+		(P.Base == None || P.Base.bStatic || P.Base.IsA('LevelInfo')) &&
+		!(Left(string(Level),9) ~= "EPILOGUE." && P.IsA('BriefingGunship'));
+}
+
+simulated function CoopProxyTrack ProxyTrackFor(Pawn P, optional bool Create)
+{
+	local int i;
+	local CoopProxyTrack T;
+
+	for(i = 0; i < ProxyTracks.Length; ++i)
+	{
+		if(ProxyTracks[i] != None && ProxyTracks[i].P == P)
+			return ProxyTracks[i];
+	}
+	if(!Create)
+		return None;
+	if(!bDisablePresentation)
+	{
+		T = Spawn(class'CoopPresentationTrack', self);
+		if(T != None)
+		{
+			CoopPresentationTrack(T).bDisablePrediction = bDisableExtrapolation;
+			CoopPresentationTrack(T).bLinearCurves = !bUseMotionCurves;
+		}
+	}
+	else if(bDisableExtrapolation)
+		T = Spawn(class'CoopMeshSnapshotTrack', self);
+	else
+		T = Spawn(class'CoopExtrapolationTrack', self);
+	if(T != None)
+	{
+		T.Init(P, Level.TimeSeconds);
+		ProxyTracks[ProxyTracks.Length] = T;
+	}
+	return T;
+}
+
+exec function CoopPresentation(bool Enabled)
+{
+	bDisablePresentation = !Enabled;
+	ClearProxyBuffers();
+	ClientMessage("Buffered facing and locomotion: " $ Enabled);
+}
+
+exec function CoopMotionCurves(bool Enabled)
+{
+	bUseMotionCurves = Enabled;
+	ClearProxyBuffers();
+	ClientMessage("Experimental position curves: " $ Enabled);
+}
+
+simulated function BeginPriorityTargetHUD()
+{
+	if(Level.NetMode != NM_Client || Pawn == None || Pawn(ClientCommandedEnemy) == None)
+		return;
+
+	EndPriorityTargetHUD();
+	if(PriorityTargetSquad == None)
+	{
+		PriorityTargetSquad = Spawn(class'CoopTargetSquad', self);
+		if(PriorityTargetSquad == None)
+			return;
+		Log("CoopTargetHUD: local presentation squad for " $ PlayerReplicationInfo.PlayerName);
+	}
+
+	PriorityTargetSquad.Stance = class<SquadStance>(DynamicLoadObject("CTGame.StanceEngageTarget", class'Class'));
+	if(PriorityTargetSquad.Stance == None)
+		return;
+	PriorityTargetSquad.HUDStance = PriorityTargetSquad.Stance;
+	PriorityTargetSquad.LastCommandedStance = PriorityTargetSquad.Stance;
+	PriorityTargetSquad.StanceType = STT_EngageTarget;
+	PriorityTargetSquad.SquadLeader = Pawn;
+	PriorityTargetSquad.SquadMembers.Length = 1;
+	PriorityTargetSquad.SetCommandedEnemy(Pawn(ClientCommandedEnemy));
+	PriorityTargetSquad.CommandedEnemy = ClientCommandedEnemy;
+	if(!bPriorityHUDLogged)
+	{
+		bPriorityHUDLogged = true;
+		Log("CoopTargetHUD: squad=" $ PriorityTargetSquad.Class.Name $ " effectClass=" $ PriorityTargetSquad.GetPropertyText("EngageEffectClass")
+			$ " stance=" $ PriorityTargetSquad.Stance $ " stanceType=" $ PriorityTargetSquad.Stance.default.StanceType
+			$ " members=" $ PriorityTargetSquad.SquadMembers.Length $ " alive=" $ PriorityTargetSquad.CountAliveMembers() $ " commanded=" $ PriorityTargetSquad.CommandedEnemy $ " targetType=" $ TargetType);
+	}
+	PrioritySavedSquad = Pawn.Squad;
+	PriorityRenderPawn = Pawn;
+	Pawn.Squad = PriorityTargetSquad;
+	bPriorityTargetHUD = true;
+}
+
+simulated function EndPriorityTargetHUD()
+{
+	if(bPriorityTargetHUD && PriorityRenderPawn != None && !PriorityRenderPawn.bDeleteMe)
+		PriorityRenderPawn.Squad = PrioritySavedSquad;
+	bPriorityTargetHUD = false;
+	PriorityRenderPawn = None;
+	PrioritySavedSquad = None;
+	if(PriorityTargetSquad != None)
+	{
+		PriorityTargetSquad.CommandedEnemy = None;
+		PriorityTargetSquad.SquadMembers.Length = 0;
+	}
+}
+
+simulated function BeginProxyRender()
+{
+	local int i;
+	local CoopPresentationTrack T;
+
+	if(Level.NetMode != NM_Client)
+		return;
+	class'CoopActionForward'.static.KeepGunshipAttachments(self);
+	BeginPriorityTargetHUD();
+	for(i = 0; i < ProxyTracks.Length; ++i)
+	{
+		T = CoopPresentationTrack(ProxyTracks[i]);
+		if(T != None)
+			T.BeginRender(Level.TimeSeconds, PresentationDelta);
+	}
+}
+
+simulated function EndProxyRender()
+{
+	local int i;
+	local CoopPresentationTrack T;
+
+	for(i = 0; i < ProxyTracks.Length; ++i)
+	{
+		T = CoopPresentationTrack(ProxyTracks[i]);
+		if(T != None)
+			T.EndRender();
+	}
+	EndPriorityTargetHUD();
+}
+
+exec function CoopPrediction(bool Enabled)
+{
+	bDisableExtrapolation = !Enabled;
+	ClearProxyBuffers();
+	ClientMessage("Bounded enemy prediction: " $ Enabled);
+}
+
+simulated function vector MotionViewOrigin()
+{
+	if(Pawn != None)
+		return Pawn.Location;
+	if(ViewTarget != None)
+		return ViewTarget.Location;
+	return Location;
+}
+
+simulated function UpdateMotionInterest()
+{
+	local int i, j, n;
+	local CoopSnapshotTrack T;
+	local Pawn Batch[4];
+	local Actor Viewer;
+	local vector Eye;
+
+	if(Level.TimeSeconds < NextMotionInterest || ProxyTracks.Length == 0)
+		return;
+	NextMotionInterest = Level.TimeSeconds + 0.05;
+	Viewer = Pawn;
+	if(Viewer == None)
+		Viewer = ViewTarget;
+	if(Viewer == None)
+		return;
+	Eye = MotionViewOrigin();
+	for(i = 0; i < ProxyTracks.Length && n < 4; ++i)
+	{
+		if(MotionInterestCursor >= ProxyTracks.Length)
+			MotionInterestCursor = 0;
+		j = MotionInterestCursor;
+		++MotionInterestCursor;
+		T = CoopSnapshotTrack(ProxyTracks[j]);
+		if(T == None || !CanSmoothProxy(T.P) || Level.TimeSeconds < T.NextInterest || VSize(T.P.Location - Eye) > 5800)
+			continue;
+		if(Level.TimeSeconds - T.P.LastRenderTime > 1 && VSize(T.P.Location - Eye) > 1500)
+			continue;
+		T.NextInterest = Level.TimeSeconds + 1;
+		Batch[n] = T.P;
+		++n;
+	}
+	if(n > 0)
+		ServerMotionInterest(Batch[0], Batch[1], Batch[2], Batch[3]);
+}
+
+function ServerMotionInterest(Pawn P0, Pawn P1, Pawn P2, Pawn P3)
+{
+	if(Level.NetMode == NM_Client || Viewport(Player) != None)
+		return;
+	if(SnapshotSender == None)
+	{
+		SnapshotSender = Spawn(class'CoopMotionSender', self);
+		if(SnapshotSender == None)
+			return;
+		SnapshotSender.PC = self;
+	}
+	SnapshotSender.Subscribe(P0);
+	SnapshotSender.Subscribe(P1);
+	SnapshotSender.Subscribe(P2);
+	SnapshotSender.Subscribe(P3);
+}
+
+function SendCombatPair(int Sequence, float Stamp, Pawn P0, Pawn P1)
+{
+	local string X0, X1;
+
+	if(CombatDictionary == None)
+		CombatDictionary = new class'CoopCombatDictionary';
+	X0 = class'CoopNative'.static.PackCombatWire(CombatDictionary.Encode(self, SnapshotSender.PoseFor(P0)));
+	X1 = class'CoopNative'.static.PackCombatWire(CombatDictionary.Encode(self, SnapshotSender.PoseFor(P1)));
+	LastCombatPacketBytes = Len(X0) + Len(X1) + 64;
+	ClientCombatPair(Sequence, Stamp, P0, X0, P1, X1);
+}
+
+simulated function ClientCombatPair(int Sequence, float Stamp, Pawn P0, string X0, Pawn P1, string X1)
+{
+	local CoopMotionState.WirePose W;
+
+	if(class'CoopNative'.static.UnpackCombatWire(X0, W))
+		ClientCombatPose(Sequence, Stamp, P0, W);
+	if(class'CoopNative'.static.UnpackCombatWire(X1, W))
+		ClientCombatPose(Sequence, Stamp, P1, W);
+}
+
+simulated function ClientCombatName(int Id, string Text)
+{
+	if(Level.NetMode != NM_Client)
+		return;
+	if(CombatDictionary == None)
+		CombatDictionary = new class'CoopCombatDictionary';
+	CombatDictionary.Register(Id, Text);
+}
+
+simulated function ClientCombatPose(int Sequence, float Stamp, Pawn P, CoopMotionState.WirePose Wire)
+{
+	local CoopSnapshotTrack Track;
+
+	if(Level.NetMode != NM_Client || !CanSmoothProxy(P))
+		return;
+	Track = CoopSnapshotTrack(ProxyTrackFor(P, true));
+	if(Track == None)
+		return;
+	if(SnapshotClock == None)
+		SnapshotClock = new class'CoopMotionClock';
+	SnapshotClock.Observe(Level.TimeSeconds, Stamp, Sequence);
+	if(CombatDictionary == None)
+		CombatDictionary = new class'CoopCombatDictionary';
+	if(CoopPresentationTrack(Track) != None)
+		CoopPresentationTrack(Track).ReceivePose(Level.TimeSeconds, Stamp, CombatDictionary.Decode(Wire), Sequence, SnapshotClock);
+	else
+		Track.ReceiveSnapshot(Level.TimeSeconds, Stamp, Wire.Position, Sequence, SnapshotClock);
+}
+
+simulated function ProxyNetworkReceived(Pawn P)
+{
+	local CoopProxyTrack Track;
+	local vector Position, Velocity;
+	local int Sequence;
+	local bool ReceivedMovement;
+
+	if(!CanSmoothProxy(P))
+		return;
+	ReceivedMovement = class'CoopNative'.static.ReadProxyMovement(P, Position, Velocity, Sequence);
+	Track = ProxyTrackFor(P);
+	if(Track == None && ReceivedMovement)
+	{
+		Track = ProxyTrackFor(P, true);
+		if(Track != None)
+			Track.ResetAt(Level.TimeSeconds, Position);
+	}
+	if(Track == None)
+		return;
+	if(ReceivedMovement)
+		Track.Receive(Level.TimeSeconds, Position, Velocity, Sequence);
+	else if(!Track.bRawReceiver)
+		Track.Receive(Level.TimeSeconds, P.Location, P.Velocity);
+}
+
 simulated function SmoothProxies(float DeltaTime)
 {
 	local Pawn P;
 	local int i;
-	local vector Error;
-	local float ErrorSize;
 
-	DebugStep("SmoothProxies: removing");
-
-	for(i = SmoothedPawns.Length - 1; i >= 0; --i)
+	for(i = ProxyTracks.Length - 1; i >= 0; --i)
 	{
-		P = SmoothedPawns[i].P;
-
-		if(P == None || P.bDeleteMe || P.Health <= 0 || P.Role != ROLE_SimulatedProxy)
+		if(ProxyTracks[i] == None || ProxyTracks[i].bDeleteMe || !CanSmoothProxy(ProxyTracks[i].P))
 		{
-			if(P != None && !P.bDeleteMe)
-				P.PrePivot = SmoothedPawns[i].BasePrePivot;
-
-			SmoothedPawns.Remove(i, 1);
+			if(ProxyTracks[i] != None)
+			{
+				ProxyTracks[i].Restore();
+				ProxyTracks[i].Destroy();
+			}
+			ProxyTracks.Remove(i, 1);
 		}
 	}
-
-	foreach DynamicActors(class'Pawn', P)
+	// Packet notifications discover moving proxies between idle scans.
+	if(Level.TimeSeconds >= NextProxyDiscovery)
 	{
-		if(P == Pawn || P.Role != ROLE_SimulatedProxy || P.Health <= 0 || P.bHidden || P.DrawType != DT_Mesh)
-			continue;
-
-		for(i = 0; i < SmoothedPawns.Length; ++i)
+		NextProxyDiscovery = Level.TimeSeconds + 0.25;
+		foreach DynamicActors(class'Pawn', P)
 		{
-			if(SmoothedPawns[i].P == P)
-				break;
+			if(CanSmoothProxy(P))
+				ProxyTrackFor(P, true);
 		}
-
-		if(i == SmoothedPawns.Length)
-		{
-			SmoothedPawns.Length = i + 1;
-			SmoothedPawns[i].P = P;
-			SmoothedPawns[i].LastLocation = P.Location;
-			SmoothedPawns[i].LastVelocity = P.Velocity;
-			SmoothedPawns[i].BasePrePivot = P.PrePivot;
-			continue;
-		}
-
-		DebugStep("SmoothProxies: " $ P);
-		if(VSize(P.Velocity) < 1 && VSize(SmoothedPawns[i].LastVelocity) < 1)
-		{
-			// The mesh stays where it was drawn
-			SmoothedPawns[i].Offset += SmoothedPawns[i].LastLocation - P.Location;
-			ErrorSize = VSize(SmoothedPawns[i].Offset);
-
-			if(ErrorSize > 1500) // Teleported
-			{
-				SmoothedPawns[i].Offset = vect(0,0,0);
-				ErrorSize = 0;
-			}
-
-			if(P.Location != SmoothedPawns[i].UpdateLocation)
-			{
-				SmoothedPawns[i].ChaseSpeed = ErrorSize / FClamp(Level.TimeSeconds - SmoothedPawns[i].UpdateTime, 0.03, 0.25);
-				SmoothedPawns[i].UpdateLocation = P.Location;
-				SmoothedPawns[i].UpdateTime = Level.TimeSeconds;
-			}
-
-			if(ErrorSize <= SmoothedPawns[i].ChaseSpeed * DeltaTime)
-				SmoothedPawns[i].Offset = vect(0,0,0);
-			else
-				SmoothedPawns[i].Offset -= Normal(SmoothedPawns[i].Offset) * SmoothedPawns[i].ChaseSpeed * DeltaTime;
-
-			P.PrePivot = SmoothedPawns[i].BasePrePivot + SmoothedPawns[i].Offset;
-			SmoothedPawns[i].LastLocation = P.Location;
-			SmoothedPawns[i].LastVelocity = P.Velocity;
-			continue;
-		}
-
-		SmoothedPawns[i].UpdateLocation = P.Location;
-		SmoothedPawns[i].UpdateTime = Level.TimeSeconds;
-		Error = P.Location - (SmoothedPawns[i].LastLocation + SmoothedPawns[i].LastVelocity * DeltaTime);
-		ErrorSize = VSize(Error);
-
-		if(ErrorSize > 300) // Teleported
-			SmoothedPawns[i].Offset = vect(0,0,0);
-		else if(ErrorSize > 2)
-			SmoothedPawns[i].Offset -= Error;
-
-		SmoothedPawns[i].Offset *= FMax(0, 1 - DeltaTime * 8);
-
-		if(VSize(SmoothedPawns[i].Offset) > 150)
-			SmoothedPawns[i].Offset = Normal(SmoothedPawns[i].Offset) * 150;
-
-		P.PrePivot = SmoothedPawns[i].BasePrePivot + SmoothedPawns[i].Offset;
-		SmoothedPawns[i].LastLocation = P.Location;
-		SmoothedPawns[i].LastVelocity = P.Velocity;
 	}
+	for(i = 0; i < ProxyTracks.Length; ++i)
+		ProxyTracks[i].Draw(Level.TimeSeconds, DeltaTime);
+	UpdateMotionInterest();
 }
 
 simulated function EnsureGrenade()
@@ -1448,7 +1809,7 @@ simulated function CheckWeaponShown(float DeltaTime)
 
 	if(Pawn.Weapon == None)
 		Problem = "no weapon";
-	else if(!Pawn.Weapon.IsInState('Idle') && !Pawn.Weapon.IsAnimating())
+	else if(!Pawn.Weapon.IsInState('Idle') && !Pawn.Weapon.IsAnimating() && (Pawn.Weapon.WeaponType != WT_Turret || !IsInState('PlayerManningTurret')))
 		Problem = "weapon not animating in state " $ Pawn.Weapon.GetStateName();
 
 	if(Problem == "")
@@ -1665,6 +2026,10 @@ event PlayerTick(float DeltaTime)
 
 	if(Level.NetMode == NM_Client)
 	{
+		EndProxyRender();
+		PresentationDelta = DeltaTime;
+		class'CoopActionForward'.static.RetryGunshipActions(self);
+		class'CoopActionForward'.static.KeepGunshipAttachments(self);
 		// CTPlayer's target selection needs the teams
 		if(Level.GRI == None)
 		{
@@ -1718,9 +2083,6 @@ event PlayerTick(float DeltaTime)
 			TestNetJump(DeltaTime);
 		LogClientStatus();
 
-		if(WatchIcon != None)
-			WatchIconTick();
-
 		if(Level.TimeSeconds >= NextHostSkinCheck)
 		{
 			NextHostSkinCheck = Level.TimeSeconds + 1.0;
@@ -1754,7 +2116,10 @@ event PlayerTick(float DeltaTime)
 	Super.PlayerTick(DeltaTime);
 
 	if(Level.NetMode == NM_Client)
+	{
+		KeepShownMarkers();
 		DebugStep("after PlayerTick");
+	}
 	else
 		HoldHostLiftRotation();
 }
@@ -1949,8 +2314,22 @@ exec function Use()
 		}
 	}
 
+	if(Level.NetMode == NM_Client && (TargetType == TGT_Marker || TargetType == TGT_MarkerCancel) && TargetMarker != None)
+	{
+		Log("ModCoop: marker order ignored for " $ PlayerReplicationInfo.PlayerName $ " at " $ TargetMarker);
+		return;
+	}
+
 	if(Level.NetMode == NM_Client && Pawn != None && TargetType == TGT_Panel && ActivateItem(Target) != None)
+	{
+		if(VSize(Target.Location - Pawn.Location) > 500)
+		{
+			Log("ModCoop: distant panel use ignored at " $ Target $ ", distance " $ int(VSize(Target.Location - Pawn.Location)));
+			return;
+		}
+
 		ServerCoopUsePanel(Target);
+	}
 
 	// CTPlayer.Use mounts a turret with Target.UsedBy, which only ran on the client: clients could never use a turret
 	if(Level.NetMode == NM_Client && Pawn != None && TargetType == TGT_MountTurret && Turret(Target) != None)
@@ -2096,8 +2475,23 @@ exec function SquadEngage()
 	Super.SquadEngage();
 }
 
+exec function SquadRecall()
+{
+	if(Pawn != None && Pawn.bIncapacitated)
+	{
+		RequestRecoveryHelp();
+		return;
+	}
+	Super.SquadRecall();
+}
+
 exec function CancelAllMarkers()
 {
+	if(Pawn != None && Pawn.bIncapacitated)
+	{
+		RequestRecoveryHelp();
+		return;
+	}
 	Log("ModCoop: squad command F4 recall");
 	Super.CancelAllMarkers();
 }
@@ -2128,15 +2522,13 @@ simulated event ETargetType SelectTargetType()
 
 	Found = Super.SelectTargetType();
 
-	/*
-	 * The marker icon of what the crosshair is on (the "+" over a bacta dispenser, the console's icon) is drawn by the helmet for
-	 * TargetMarker. ACTPlayer::SelectTargetType takes the marker of the item looked at (Target.SquadMarker) only for the leader of a
-	 * squad (Pawn.Squad.SquadLeader == Pawn): a client, with no squad of its own, never had it, while the host had (the user's
-	 * screenshots 2026-11-14). A client gets the item's marker when the server lets it see that marker (SyncMarkerVisibility). The
-	 * target type isn't changed: the item is still used by hand.
-	 */
-	if(Level.NetMode == NM_Client && Pawn != None && TargetMarker == None && Target != None && (Pawn.Squad == None || Pawn.Squad.SquadLeader != Pawn))
-		TargetMarker = ShownMarkerOf(Target);
+	if(Level.NetMode == NM_Client && ActivateItem(Target) != None)
+	{
+		if(Found == TGT_Panel && IsMarkerShown(Target.SquadMarker))
+			TargetMarker = Target.SquadMarker;
+		else
+			TargetMarker = None;
+	}
 
 	// A turret with a marker is an order for the squad, not for a client: Use did nothing until the player stood right at it (GEO_04A, test turretnear)
 	if(Pawn != None && Found == TGT_Marker && Turret(Target) != None && (Pawn.Squad == None || Pawn.Squad.SquadLeader != Pawn))
@@ -2203,6 +2595,7 @@ function ServerCoopUseTurret(Turret T)
 	}
 
 	T.UsedBy(Pawn);
+	Log("CoopPlayer: after UsedBy " $ T $ " gunner=" $ T.Gunner $ " fp=" $ T.FPWeaponClass $ " weapon=" $ Pawn.Weapon $ " inventory=" $ Pawn.FindInventoryType(T.FPWeaponClass));
 
 	if(T.Gunner != Pawn)
 		return;
@@ -2220,10 +2613,11 @@ function ServerCoopUseTurret(Turret T)
 	}
 
 	Log("CoopPlayer: " $ PlayerReplicationInfo.PlayerName $ " mans " $ T);
+	bClientTurretCamera = false;
 	ClientCoopManTurret(T, T.Yaw, T.Pitch, T.Rotation.Pitch, T.Rotation.Yaw, T.Rotation.Roll, Hide);
 }
 
-function ServerCoopTurretAim(int NewYaw, int NewPitch)
+function ServerCoopTurretAim(int NewYaw, int NewPitch, optional vector NewCameraLocation)
 {
 	local Turret T;
 
@@ -2231,6 +2625,13 @@ function ServerCoopTurretAim(int NewYaw, int NewPitch)
 
 	if(T == None || T.Gunner != Pawn)
 		return;
+
+	// One unreliable packet keeps the camera and angles together. On loss the last pair stays valid; the server still traces and fires.
+	if(NewCameraLocation != vect(0,0,0))
+	{
+		ClientTurretCamera = NewCameraLocation;
+		bClientTurretCamera = true;
+	}
 
 	// The turret's own clamping and bone rotations
 	T.ChangeAngle(NewYaw - T.Yaw, NewPitch - T.Pitch, 100);
@@ -2256,6 +2657,15 @@ static function rotator TurretView(Turret T, int Yaw, int Pitch)
 	R.Roll = 0;
 
 	return R;
+}
+
+// Server: the camera sent by the client, or the old estimate until the first aim packet arrives
+function vector ServerTurretCamera(Turret T, Pawn P)
+{
+	if(bClientTurretCamera)
+		return ClientTurretCamera;
+
+	return T.Location + P.EyePosition() + vect(0,0,1) * T.TurretHeight;
 }
 
 simulated function ClientCoopManTurret(Turret T, int StartYaw, int StartPitch, int BasePitch, int BaseYaw, int BaseRoll, optional Actor HideAlso)
@@ -2645,8 +3055,14 @@ function ServerCoopUsePanel(Actor NewTarget)
 
 	TargetActivate = ActivateItem(NewTarget);
 
-	if(IsCoopHost() || Pawn == None || TargetActivate == None || VSize(TargetActivate.Location - Pawn.Location) > 500)
+	if(IsCoopHost() || Pawn == None || TargetActivate == None)
 		return;
+
+	if(VSize(TargetActivate.Location - Pawn.Location) > 500)
+	{
+		Log("ModCoop: panel use refused for " $ PlayerReplicationInfo.PlayerName $ " at " $ TargetActivate $ ", distance " $ int(VSize(TargetActivate.Location - Pawn.Location)));
+		return;
+	}
 
 	if(!class'CoopGame'.static.MemberCanUse(Pawn, TargetActivate))
 	{
@@ -2715,6 +3131,33 @@ simulated function PawnRevived(Pawn P)
 		ClientCoopPawnRevived();
 }
 
+simulated function SetRecoveryFailure(string Title, string Detail)
+{
+	RecoveryFailureTitle = Title;
+	RecoveryFailureDetail = Detail;
+	RecoveryFailureUntil = Level.TimeSeconds + 5.0;
+}
+
+simulated function ClientCoopRecoveryFailure(string Title, string Detail)
+{
+	SetRecoveryFailure(Title, Detail);
+}
+
+function ServerCoopRequestHelp()
+{
+	if(Role == ROLE_Authority && CoopGame(Level.Game) != None && CoopGame(Level.Game).Recovery != None)
+		CoopGame(Level.Game).Recovery.RequestHelp(self);
+}
+
+function RequestRecoveryHelp()
+{
+	Log("CoopRecovery: help input " $ self $ " state=" $ GetStateName());
+	if(Level.NetMode == NM_Client)
+		ServerCoopRequestHelp();
+	else if(CoopGame(Level.Game) != None && CoopGame(Level.Game).Recovery != None)
+		CoopGame(Level.Game).Recovery.RequestHelp(self);
+}
+
 // See CoopGame.SyncIncapacitated. P is None if it is not relevant for this client.
 simulated function ClientCoopSetIncapacitated(Pawn P, bool bIncapacitated)
 {
@@ -2768,7 +3211,16 @@ event PlayerCalcView(out actor ViewActor, out vector CameraLocation, out rotator
 {
 	local float Alpha;
 
+	class'CoopRecoveryPose'.static.Update(self);
 	Super.PlayerCalcView(ViewActor, CameraLocation, CameraRotation);
+
+	if(Level.NetMode != NM_Client && Left(string(Level), 9) ~= "EPILOGUE." && Pawn != None)
+	{
+		EpilogueNativeLocation = CameraLocation;
+		EpilogueNativeRotation = CameraRotation;
+		EpilogueNativeViewActor = ViewActor;
+		EpilogueNativeFOV = FOVAngle;
+	}
 
 	// The lobby: the loading screen closes every menu when the map is up, so the menu opens whenever none is open (see CoopLobby)
 	if(LobbyState != "" && LobbyState != "START" && Player != None && Player.Console != None && Player.Console.CurMenu == None)
@@ -3033,25 +3485,19 @@ simulated function ClientCoopHostWaitAnim(Pawn P, name Anim)
 	ClientCoopScriptAnim(P, Anim, 1.0, true);
 }
 
-/*
- * The host's own commando has no skin (single player never shows it from outside): the host saw it black over the shoulder, the
- * clients see it fine. While the host sees it from outside (the lift view and the flight back into the eyes) it wears the clients'
- * white armor, lit like the squad next to it.
- */
+// Outside views keep Boss's canonical material; returning to first person does not restore the white placeholder.
 simulated function SetHostOutsideLook(bool bOn)
 {
 	if(Level.NetMode == NM_Client || Pawn == None || CoopCommando(Pawn) != None)
 		return;
+	if(HostSkin != None)
+		Pawn.Skins[0] = HostSkin;
 
 	if(bOn)
 	{
-		Pawn.Skins[0] = class'CoopCommando'.default.CoopSkins[0];
 		Pawn.AmbientGlow = 40;
 		return;
 	}
-
-	if(Pawn.Skins.Length > 0 && Pawn.Skins[0] == class'CoopCommando'.default.CoopSkins[0])
-		Pawn.Skins[0] = None;
 
 	Pawn.AmbientGlow = Pawn.default.AmbientGlow;
 }
@@ -3106,6 +3552,41 @@ simulated function CalcWatchView(out actor ViewActor, out vector CameraLocation,
 		}
 
 		RestoreWatchedPawn();
+		return;
+	}
+
+	if(Left(string(Level), 9) ~= "EPILOGUE.")
+	{
+		if(bEpilogueCameraLocationValid && P.Base != None && P.Base.IsA('BriefingGunship'))
+			Head = P.Base.GetBoneLocation('cloneAttach1') + EpilogueCameraLocation;
+		else
+		{
+			Head = P.GetBoneLocation('lightAttach');
+
+			if(Head == vect(0,0,0) || VSize(Head - P.Location) > 3000)
+				Head = P.Location + P.EyePosition();
+		}
+
+		if(bEpilogueSyncView)
+			DesiredRotation = EpilogueInitialRotation;
+		else
+			DesiredRotation = Rotation;
+
+		DesiredRotation.Roll = 0;
+
+		if(WatchCameraPawn != P)
+			Log("CoopGame: epilogue host view " $ P $ " camera " $ Head $ ", independent rotation " $ DesiredRotation);
+
+		WatchCameraPawn = P;
+		WatchCameraLocation = Head;
+		WatchCameraRotation = DesiredRotation;
+		WatchCameraTime = Level.TimeSeconds;
+		P.SetRotation(DesiredRotation);
+		ViewActor = P;
+		CameraLocation = Head;
+		CameraRotation = DesiredRotation;
+		bBehindView = false;
+		HideEpilogueWatchedPawn(P);
 		return;
 	}
 
@@ -3207,6 +3688,30 @@ simulated function FixEyeHeight()
 
 	Pawn.bUpdateEyeHeight = true;
 	Pawn.EyeHeight = Pawn.BaseEyeHeight;
+}
+
+simulated function HideEpilogueWatchedPawn(Pawn P)
+{
+	local int i, n;
+
+	if(WatchHiddenPawn == P)
+		return;
+
+	RestoreWatchedPawn();
+	WatchHiddenPawn = P;
+	WatchHiddenActors[0] = P;
+	n = 1;
+
+	for(i = 0; i < P.Attached.Length; ++i)
+	{
+		if(P.Attached[i] == None)
+			continue;
+
+		WatchHiddenActors[n++] = P.Attached[i];
+	}
+
+	for(i = 0; i < WatchHiddenActors.Length; ++i)
+		WatchHiddenActors[i].bHidden = true;
 }
 
 simulated function RestoreWatchedPawn()
@@ -3443,22 +3948,54 @@ simulated function ClientCoopTestLag(int Milliseconds)
 }
 
 // Test only: a console command on this client (e.g. CoopGame test "weaponpickup" switches weapons like the player)
+simulated function ClientCoopTestUsePanel(ActivateItem Panel)
+{
+	if(Panel == None || Pawn == None)
+	{
+		Log("CoopTest: use panel reference missing " $ Panel);
+		return;
+	}
+
+	Target = Panel;
+	TargetType = TGT_Panel;
+	bUse = true;
+	Log("CoopTest: use panel reference " $ Panel $ " state " $ Panel.GetStateName());
+	Use();
+}
+
 simulated function ClientCoopTestCommand(string Command)
 {
 	local ActivateItem Panel;
 	local Pawn FacingPawn;
+	local PlayerCommando BossPawn;
 	local Inventory Inv;
 	local MarkerIconActor Icon;
+	local SquadMarker TestMarker;
 	local Mover Mov;
+	local StaticMeshActor MeshActor;
 	local Turret Tur;
 	local Actor A, Piece;
-	local vector Aim;
+	local vector Aim, Attach, IconTraceEnd, IconHitLocation, IconHitNormal;
+	local Actor IconHitActor;
+	local rotator AimRotation;
+	local SceneManager SM;
+	local int Count, PawnCount;
+	local string BaseClassName;
+	local name DownSeq;
+	local float DownFrame;
+
+	if(Command ~= "CycleZoom")
+	{
+		FOV(0);
+		Log("CoopTest: zoom: weapon=" $ Pawn.Weapon $ " bZoom=" $ bZoom $ " bZooming=" $ bZooming $ " FOV=" $ FOVAngle $ " desired=" $ DesiredFOV);
+		return;
+	}
 
 	// Holding fire like the button (the console alias Fire doesn't work from a console command)
 	if(Command ~= "HoldFire" || Command ~= "ReleaseFire")
 	{
 		bFire = byte(Command ~= "HoldFire");
-		Log("ModCoop: Test " $ Command $ ": Weapon=" $ Pawn.Weapon $ " State=" $ Pawn.Weapon.GetStateName() $ " Ammo=" $ Pawn.Weapon.AmmoType.AmmoAmount);
+		Log("ModCoop: Test " $ Command $ ": Weapon=" $ Pawn.Weapon $ " State=" $ Pawn.Weapon.GetStateName() $ " Ammo=" $ Pawn.Weapon.AmmoType.AmmoAmount $ " bZoom=" $ bZoom $ " FOV=" $ FOVAngle);
 
 		if(bFire != 0)
 			Fire(0);
@@ -3473,6 +4010,74 @@ simulated function ClientCoopTestCommand(string Command)
 	{
 		TurretYaw = 3000;
 		TurretPitch = -1000;
+		return;
+	}
+
+	if(Command ~= "BossSkinLog")
+	{
+		foreach DynamicActors(class'PlayerCommando', BossPawn)
+			if(CoopCommando(BossPawn) == None && BossPawn.Skins.Length > 0)
+				Log("CoopTest: Boss material client pawn=" $ BossPawn $ " skin=" $ BossPawn.Skins[0]);
+		return;
+	}
+
+	if(Command ~= "CallHelpKey")
+	{
+		Log("CoopTest: help key before state=" $ GetStateName() $ " incap=" $ Pawn.bIncapacitated);
+		ConsoleCommand("CancelAllMarkers");
+		return;
+	}
+
+	if(Command ~= "DownPoseLog")
+	{
+		Count = 0;
+		foreach DynamicActors(class'Pawn', FacingPawn)
+		{
+			if(!FacingPawn.bIncapacitated && FacingPawn.Health > 0)
+				continue;
+			++Count;
+			FacingPawn.GetAnimParams('', DownSeq, DownFrame);
+			Log("CoopTest: client down pose pawn=" $ FacingPawn $ " class=" $ FacingPawn.Class.Name $ " anim=" $ DownSeq
+				$ " frame=" $ DownFrame $ " physics=" $ FacingPawn.Physics
+				$ " loc=" $ FacingPawn.Location $ " rotation=" $ FacingPawn.Rotation $ " prePivot=" $ FacingPawn.PrePivot
+				$ " mesh=" $ FacingPawn.Mesh $ " hidden=" $ FacingPawn.bHidden $ " controller=" $ FacingPawn.Controller);
+		}
+		Log("CoopTest: client down pose count=" $ Count);
+		return;
+	}
+
+	if(Command ~= "TargetMarkLog")
+	{
+		Log("CoopTest: targetmark client: target=" $ Target $ " type=" $ TargetType $ " commanded=" $ ClientCommandedEnemy $ " rotation=" $ Rotation);
+		if(Pawn(Target) != None)
+			Log("CoopTest: targetmark client health=" $ Pawn(Target).Health);
+		if(Pawn(ClientCommandedEnemy) != None)
+			Log("CoopTest: targetmark client commandedHealth=" $ Pawn(ClientCommandedEnemy).Health);
+		foreach DynamicActors(class'Actor', A)
+		{
+			if(InStr(Caps(string(A.Class.Name)), "HOLOHUD_ENGAGEENEMY") != -1)
+				Log("CoopTest: targetmark client effect=" $ A $ " base=" $ A.Base $ " owner=" $ A.Owner
+					$ " hidden=" $ A.bHidden $ " loc=" $ A.Location $ " drawType=" $ A.DrawType
+					$ " skeletal=" $ Emitter(A).SkeletalMeshActor $ " autoDestroy=" $ Emitter(A).AutoDestroy);
+		}
+		return;
+	}
+
+	// Test only: attempts a squad order on a marker, including from beyond interaction range
+	if(Left(Command, 10) ~= "UseMarker ")
+	{
+		foreach AllActors(class'SquadMarker', TestMarker)
+		{
+			if(string(TestMarker.Tag) ~= Mid(Command, 10) || string(TestMarker.Name) ~= Mid(Command, 10))
+			{
+				Target = TestMarker.Anchor;
+				TargetMarker = TestMarker;
+				TargetType = TGT_Marker;
+				Log("CoopTest: UseMarker " $ TestMarker $ " at " $ TestMarker.Location $ " from " $ Pawn.Location);
+				Use();
+			}
+		}
+
 		return;
 	}
 
@@ -3503,50 +4108,109 @@ simulated function ClientCoopTestCommand(string Command)
 		return;
 	}
 
+	if(Left(Command, 8) ~= "MeshLog ")
+	{
+		foreach AllActors(class'StaticMeshActor', MeshActor)
+		{
+			if(InStr(Caps(string(MeshActor.StaticMesh)), Caps(Mid(Command, 8))) != -1)
+				Log("CoopTest: meshinfo: client " $ MeshActor $ " mesh " $ MeshActor.StaticMesh $ " loc " $ MeshActor.Location $ " pivot " $ MeshActor.PrePivot $ " scale " $ MeshActor.DrawScale $ " scale3D " $ MeshActor.DrawScale3D $ " rot " $ MeshActor.Rotation $ " phys " $ MeshActor.Physics $ " role " $ MeshActor.RemoteRole $ " static " $ MeshActor.bStatic $ " nodelete " $ MeshActor.bNoDelete $ " hidden " $ MeshActor.bHidden $ " base " $ MeshActor.Base $ " instance " $ MeshActor.StaticMeshInstance);
+		}
+
+		return;
+	}
+
+	if(Left(Command, 11) ~= "MatineeLog ")
+	{
+		Count = 0;
+
+		foreach AllActors(class'SceneManager', SM)
+		{
+			if(string(SM.Tag) ~= Mid(Command, 11))
+			{
+				++Count;
+				Log("CoopTest: matinee client scene " $ SM $ " running " $ SM.GetPropertyText("bIsRunning") $ " started " $ SM.GetPropertyText("bIsSceneStarted") $ " time " $ SM.GetPropertyText("CurrentTime") $ " pct " $ SM.GetPropertyText("PctSceneComplete") $ " affected " $ SM.GetPropertyText("AffectedActor"));
+			}
+		}
+
+		if(Count == 0)
+			Log("CoopTest: matinee client scene None tag " $ Mid(Command, 11));
+
+		foreach AllActors(class'Actor', A)
+		{
+			if(A.IsA('WookieeDropship'))
+				Log("CoopTest: matinee client ship " $ A $ " loc " $ A.Location $ " rot " $ A.Rotation $ " physics " $ A.Physics $ " hidden " $ A.bHidden);
+		}
+
+		return;
+	}
+
+	if(Command ~= "TrackerLog" && Helmet != None)
+	{
+		Aim = Helmet.ObjectivePosition;
+
+		if(Helmet.ObjectiveActor != None)
+			Aim = Helmet.ObjectiveActor.Location;
+
+		Log("CoopTest: tracker client show " $ Helmet.bShowObjectiveTracker $ " actor " $ Helmet.ObjectiveActor $ " target " $ Aim $ " pawn " $ Pawn.Location $ " view " $ Rotation);
+		return;
+	}
+
+	// Test only: leave the actual native target, whose network name can differ from the server.
+	if(Command ~= "IsolateLookedItem")
+	{
+		Count = 0;
+		foreach DynamicActors(class'Actor', A)
+		{
+			if(A != Target && A.bDrawHUDMarkerIcon)
+			{
+				A.bDrawHUDMarkerIcon = false;
+				++Count;
+			}
+		}
+		if(Target != None)
+			Target.bDrawHUDMarkerIcon = true;
+		foreach DynamicActors(class'Pawn', FacingPawn)
+		{
+			FacingPawn.bHidden = true;
+			FacingPawn.SetCollision(false, false, false);
+			++PawnCount;
+		}
+		Log("CoopTest: interaction isolation target=" $ Target $ " client suppressed=" $ Count $ " pawns=" $ PawnCount);
+		return;
+	}
+
 	// Test only: the marker holograms near the pawn as this client has them
 	if(Command ~= "MarkerIcons")
 	{
-		foreach AllActors(class'MarkerIconActor', Icon)
+		if(Target != None)
 		{
-			if(Pawn != None && VSize(Icon.Location - Pawn.Location) < 800)
-				Log("CoopTest: icon " $ Icon.Class.Name $ " " $ Icon $ " hidden " $ Icon.bHidden $ " alpha " $ Icon.CurrentAlpha $ " morph " $ Icon.CurrentMorph $ " mesh " $ Icon.StaticMesh $ " state " $ Icon.GetStateName() $ " role " $ Icon.Role $ " dist " $ int(VSize(Icon.Location - Pawn.Location)) $ " anchor " $ SquadMarker(Icon).Anchor $ " allowed " $ IsMarkerShown(SquadMarker(Icon)) $ " target " $ Target $ " TargetMarker " $ TargetMarker);
+			IconTraceEnd = Target.Location;
+			IconTraceEnd.Z += Target.HUDMarkerIconZOffset;
+			IconHitActor = Trace(IconHitLocation, IconHitNormal, IconTraceEnd, Pawn.Location + Pawn.EyePosition(), true);
+			Log("CoopTest: marker target " $ Target $ " link " $ Target.SquadMarker $ " traceHit=" $ IconHitActor
+				$ " class=" $ IconHitActor.Class.Name $ " hitSquadMarker=" $ IconHitActor.SquadMarker $ " drawIcon=" $ Target.bDrawHUDMarkerIcon $ " hidden=" $ Target.bHidden);
+
+			if(ActivateItem(Target) != None)
+				Log("CoopTest: interaction target=" $ Target $ " class=" $ Target.Class.Name $ " dist=" $ int(VSize(Target.Location - Pawn.Location)) $ " range=" $ ActivateItem(Target).PlayerRange $ " TargetMarker=" $ TargetMarker $ " TargetType=" $ TargetType);
 		}
+		if(Helmet != None)
+			Log("CoopTest: marker command prompt=" $ Helmet.bShowSquadCommandPrompt $ " type=" $ TargetType);
 
-		return;
-	}
-
-	// Test only: the nearest hologram, shown at full alpha, then every change of it logged each frame (WatchIconTick)
-	if(Command ~= "WatchIcon")
-	{
 		foreach AllActors(class'MarkerIconActor', Icon)
 		{
-			if(Pawn != None && (WatchIcon == None || VSize(Icon.Location - Pawn.Location) < VSize(WatchIcon.Location - Pawn.Location)))
-				WatchIcon = Icon;
+			if(Pawn != None && VSize(Icon.Location - Pawn.Location) < 3000)
+				Log("CoopTest: icon " $ Icon.Class.Name $ " " $ Icon $ " hidden " $ Icon.bHidden $ " alpha " $ Icon.CurrentAlpha $ " morph " $ Icon.CurrentMorph $ " mesh " $ Icon.StaticMesh $ " state " $ Icon.GetStateName() $ " role " $ Icon.Role $ " dist " $ int(VSize(Icon.Location - Pawn.Location)) $ " loc " $ Icon.Location $ " view " $ Rotation $ " anchor " $ Icon.GetPropertyText("Anchor") $ " allowed " $ IsMarkerShown(SquadMarker(Icon)) $ " target " $ Target $ " TargetMarker " $ TargetMarker $ " TargetType " $ TargetType $ " Owner=" $ Icon.Owner $ " DrawType=" $ Icon.DrawType $ " Scale=" $ Icon.DrawScale $ " Color=" $ Icon.CurrentColor.R $ "," $ Icon.CurrentColor.G $ "," $ Icon.CurrentColor.B $ " visionColor=" $ Icon.EnhancedVisionColor.R $ "," $ Icon.EnhancedVisionColor.G $ "," $ Icon.EnhancedVisionColor.B $ " deleted=" $ Icon.bDeleteMe);
+				TestMarker = SquadMarker(Icon);
+
+				if(TestMarker != None)
+					Log("CoopTest: marker native " $ TestMarker $ " setup " $ TestMarker.bSetupPhase $ " active " $ TestMarker.bMarkerActive $ " valid " $ TestMarker.bValidSetup $ " always " $ TestMarker.AlwaysVisible $ " radius " $ TestMarker.TargetingRadius $ " distance " $ TestMarker.TargetingDistance);
 		}
-
-		WatchIcon.bHidden = false;
-		WatchIcon.CurrentAlpha = 1;
-		WatchIcon.CurrentMorph = 1;
-		bIconWatchHidden = false;
-		WatchAlpha = 1;
-		class'CoopPlayer'.default.WatchIcon = WatchIcon;
-		Log("CoopTest: watch " $ WatchIcon $ " state " $ WatchIcon.GetStateName() $ " at " $ Level.TimeSeconds);
-		return;
-	}
-
-	// Test only: the holograms near the pawn shown at full alpha (does that draw them?)
-	if(Command ~= "ForceIcons")
-	{
-		foreach AllActors(class'MarkerIconActor', Icon)
+		foreach DynamicActors(class'Pawn', FacingPawn)
 		{
-			if(Pawn != None && VSize(Icon.Location - Pawn.Location) < 800)
-			{
-				Icon.bHidden = false;
-				Icon.CurrentAlpha = 1;
-				Icon.CurrentMorph = 1;
-
-				Log("CoopTest: icon forced " $ Icon);
-			}
+			if(VSize(FacingPawn.Location - Pawn.Location) < 2000)
+				Log("CoopTest: vision pawn " $ FacingPawn $ " class=" $ FacingPawn.Class.Name $ " loc=" $ FacingPawn.Location
+					$ " hidden=" $ FacingPawn.bHidden $ " role=" $ FacingPawn.Role $ " color=" $ FacingPawn.EnhancedVisionColor.R $ "," $ FacingPawn.EnhancedVisionColor.G $ "," $ FacingPawn.EnhancedVisionColor.B
+					$ " health=" $ FacingPawn.Health $ " controller=" $ FacingPawn.Controller $ " mesh=" $ FacingPawn.Mesh);
 		}
 
 		return;
@@ -3736,6 +4400,45 @@ simulated function ClientCoopTestCommand(string Command)
 		return;
 	}
 
+	if(Command ~= "EpilogueLog")
+	{
+		if(ViewTarget != None && ViewTarget.Base != None)
+			Attach = ViewTarget.Base.GetBoneLocation('cloneAttach1');
+		Log("CoopTest: epilogue client camera=" $ EpilogueCameraLocation $ " valid=" $ bEpilogueCameraLocationValid
+			$ " watch=" $ WatchCameraLocation $ " attach=" $ Attach $ " attachRot=" $ ViewTarget.Base.GetBoneRotation('cloneAttach1') $ " base=" $ ViewTarget.Base $ " rotation=" $ WatchCameraRotation $ " ownRotation=" $ Rotation
+			$ " initial=" $ EpilogueInitialRotation $ " sync=" $ bEpilogueSyncView $ " viewTarget=" $ ViewTarget $ " fov=" $ FOVAngle
+		$ " fixed=" $ bFixedCamera $ " fixedLoc=" $ FixedLocation $ " fixedRot=" $ FixedRotation $ " oldLoc=" $ OldCameraLoc $ " oldRot=" $ OldCameraRot $ " locked=" $ bCameraPositionLocked $ " motionTracks=" $ ProxyTracks.Length);
+		foreach AllActors(class'Actor', A)
+		{
+			if(A.IsA('CloneCommando') || A.IsA('BriefingGunship') || InStr(Caps(string(A.Class.Name)), "YODA") != -1 || InStr(Caps(string(A.Class.Name)), "HOLO") != -1 || (A.Mesh != None && VSize(A.Location - ViewTarget.Location) < 1500) || VSize(A.Location - ViewTarget.Location) < 500)
+				Log("CoopTest: epilogue client actor=" $ A $ " class=" $ A.Class.Name $ " loc=" $ A.Location $ " rot=" $ A.Rotation $ " base=" $ A.Base
+					$ " physics=" $ A.Physics $ " mesh=" $ A.Mesh $ " hidden=" $ A.bHidden $ " drawType=" $ A.DrawType
+					$ " drawScale=" $ A.DrawScale $ " prePivot=" $ A.PrePivot $ " style=" $ A.Style $ " skins=" $ A.Skins.Length);
+			if(A.Skins.Length > 0)
+				Log("CoopTest: epilogue client actor skin=" $ A.Skins[0]);
+			if(A.IsA('Yoda') || A.IsA('BriefingGunship') || A.IsA('CloneCommando'))
+			{
+				A.GetAnimParams('', DownSeq, DownFrame);
+				BaseClassName = "None";
+				if(A.Base != None)
+					BaseClassName = string(A.Base.Class.Name);
+				Log("CoopTest: epilogue client scene anim=" $ DownSeq $ " frame=" $ DownFrame $ " baseClass=" $ BaseClassName $ " relative=" $ A.RelativeLocation);
+			}
+		}
+		return;
+	}
+
+	// Test only: points the local camera at a world position
+	if(Left(Command, 7) ~= "LookAt " && Pawn != None)
+	{
+		Aim = vector(Mid(Command, 7));
+		SetRotation(rotator(Aim - (Pawn.Location + Pawn.EyePosition())));
+		DesiredRotation = Rotation;
+		bEpilogueSyncView = false;
+		Log("CoopTest: LookAt " $ Aim $ " view " $ Rotation);
+		return;
+	}
+
 	// Test only: Use as the player presses it, on what the crosshair is on now
 	if(Command ~= "UseLooked")
 	{
@@ -3748,9 +4451,21 @@ simulated function ClientCoopTestCommand(string Command)
 		return;
 	}
 
+	if(Left(Command, 12) ~= "AimTurretAt " && Pawn != None && Turret(Machine) != None)
+	{
+		Aim = vector(Mid(Command, 12));
+		AimRotation = rotator(Aim - Turret(Machine).GetCameraLocation());
+		TurretYaw = AimRotation.Yaw;
+		TurretPitch = AimRotation.Pitch;
+		SetRotation(AimRotation);
+		ServerCoopTurretAim(TurretYaw, TurretPitch, Turret(Machine).GetCameraLocation());
+		Log("CoopTest: AimTurretAt " $ Aim $ " Yaw=" $ TurretYaw $ " Pitch=" $ TurretPitch);
+		return;
+	}
+
 	if(Command ~= "TurretLog")
 	{
-		Log("CoopTest: aim: client Yaw=" $ TurretYaw $ " Pitch=" $ TurretPitch $ " view=" $ Rotation $ " Loc=" $ Pawn.Location $ " eye=" $ Pawn.EyePosition() $ " " $ TurretBones(Turret(Machine)));
+		Log("CoopTest: aim: client Yaw=" $ TurretYaw $ " Pitch=" $ TurretPitch $ " view=" $ Rotation $ " Loc=" $ Pawn.Location $ " eye=" $ Pawn.EyePosition() $ " cameraPos=" $ (Pawn.Location + Pawn.EyePosition()) $ " Hit=" $ HitLocation $ " TargetDir=" $ Turret(Machine).TargetDirection $ " " $ TurretBones(Turret(Machine)));
 		return;
 	}
 
@@ -4007,7 +4722,7 @@ simulated function ClientCoopPawnRevived()
 }
 
 // True on the listen server for the controller of the local player
-// Pawn of another living player the dead client can watch until it respawns
+// Pawn of another living player the dead client can watch during the short squad-loss hold
 function Pawn FindSpectateTarget()
 {
 	local Controller C;
@@ -4034,9 +4749,13 @@ simulated function bool IsCoopHost()
 
 function Possess(Pawn APawn)
 {
+	if(APawn != None && Role == ROLE_Authority)
+		bHadGameplayPawn = true;
 	if(CoopCommando(APawn) == None && !bCoopTakeover)
 	{
 		Super.Possess(APawn);
+		if(IsCoopHost())
+			ApplyHostSkin();
 		return;
 	}
 
@@ -4059,7 +4778,7 @@ function bool RestartGame()
 		return Super.RestartGame();
 	}
 
-	return false; // Clients just respawn
+	return false; // CoopGame and CoopRecovery decide whether a checkpoint may create a pawn
 }
 
 // Console command for clients that got stuck or separated from the host
@@ -4274,7 +4993,25 @@ state CoopWatching
 		if(Pawn != None)
 			Pawn.Acceleration = vect(0,0,0);
 
-		if(bLiftView)
+		if(Left(string(Level), 9) ~= "EPILOGUE.")
+		{
+			if(bEpilogueSyncView)
+			{
+				SetRotation(EpilogueInitialRotation);
+				DesiredRotation = EpilogueInitialRotation;
+			}
+			else
+				UpdateRotation(DeltaTime, 2);
+
+			if(aTurn != 0 || aLookUp != 0)
+				bEpilogueSyncView = false;
+
+			if(Role < ROLE_Authority)
+				ReplicateMove(DeltaTime, vect(0,0,0), DCLICK_None, rot(0,0,0));
+			else
+				ProcessMove(DeltaTime, vect(0,0,0), DCLICK_None, rot(0,0,0));
+		}
+		else if(bLiftView)
 			AddLiftLook(DeltaTime);
 	}
 
@@ -4411,7 +5148,7 @@ state PlayerManningTurret
 	function PlayerMove(float DeltaTime)
 	{
 		local Turret T;
-		local vector Loc;
+		local vector Loc, CameraLocation;
 		local float SpeedMax;
 		local Inventory Inv;
 
@@ -4477,12 +5214,15 @@ state PlayerManningTurret
 			}
 		}
 
-		if((TurretYaw != SentTurretYaw || TurretPitch != SentTurretPitch) && Level.TimeSeconds >= NextTurretSend)
+		CameraLocation = Pawn.Location + Pawn.EyePosition();
+
+		if((TurretYaw != SentTurretYaw || TurretPitch != SentTurretPitch || VSize(CameraLocation - SentTurretCamera) > 1.0) && Level.TimeSeconds >= NextTurretSend)
 		{
 			NextTurretSend = Level.TimeSeconds + 0.03;
 			SentTurretYaw = TurretYaw;
 			SentTurretPitch = TurretPitch;
-			ServerCoopTurretAim(TurretYaw, TurretPitch);
+			SentTurretCamera = CameraLocation;
+			ServerCoopTurretAim(TurretYaw, TurretPitch, CameraLocation);
 		}
 
 		if(class'CoopConfig'.default.bDebugLog && Level.TimeSeconds >= NextTurretLog)
@@ -4654,7 +5394,7 @@ state Dead
 		if(Role < ROLE_Authority)
 			return;
 
-		// Watch another player until the respawn
+		// Watch another player during the short squad-loss hold
 		SpectateTarget = FindSpectateTarget();
 
 		if(SpectateTarget != None)
@@ -4665,12 +5405,11 @@ state Dead
 			ClientSetBehindView(true);
 		}
 
-		ClientCoopMessage("You are dead. You will respawn next to the host shortly.");
 	}
 
 	function Timer()
 	{
-		// Clients don't get the single player death menu (it would load a save game locally). The server respawns them automatically.
+		// Clients don't get the single player death menu; CoopRecovery restores the reached checkpoint for the whole squad.
 		if(Level.NetMode == NM_Client || !IsCoopHost())
 		{
 			bFrozen = false;
@@ -4682,7 +5421,21 @@ state Dead
 	}
 }
 
+state CtrlIncapacitated
+{
+	exec function CancelAllMarkers()
+	{
+		Log("CoopRecovery: state help F4");
+		RequestRecoveryHelp();
+	}
+
+	exec function SquadRecall()
+	{
+		RequestRecoveryHelp();
+	}
+}
+
 defaultproperties
 {
-	HostSkin=Shader'CloneTextures.CloneTextures.CloneCommandoWhite_Shader'
+	HostSkin=Shader'CloneTextures.CloneTextures.CloneCommando38_Shader'
 }

@@ -8,14 +8,14 @@ class CoopGame extends CTGameInfoSP config(ModCoop);
  * CoopGame
  * Host-authoritative campaign coop on a listen server.
  * - The host plays exactly like in single player and keeps the Delta squad.
- * - Clients spawn as additional commandos next to the host, respawn there after dying and follow the host on level changes.
- * - Progress only exists on the host. The engine can't save on a listen server so the checkpoint is the beginning of the current level.
+ * - Clients take over Delta members and follow the host on level changes; CoopRecovery handles death without respawning.
+ * - Real checkpoint and slot saves rewind the host's world. Clients load the clean map and get the saved state by replication.
  * Uses native UE2 replication only. The single player level scripts run on the server as usual.
  */
 
 var() config int   MaxCoopPlayers;        // Including the host
-var() config float ClientRespawnDelay;    // Seconds before a dead client respawns next to the host
-var() config float ClientBleedOutTime;    // Seconds an incapacitated client can wait for a revive before he bleeds out and respawns
+var() config float ClientRespawnDelay;    // Delay between initial spawn retries; genuine deaths never respawn
+var() config float ClientBleedOutTime;    // Legacy clientdown fixture only; live rescue time is CoopRecovery's 30 seconds
 var() config bool  bPrivateNetworksOnly;  // Only accept clients from LAN/VPN address ranges
 var() config float CatchUpDistance;       // Clients further away from the host are moved to him after CatchUpDelay seconds (0 disables it)
 var() config float CatchUpDelay;
@@ -25,7 +25,11 @@ var() config float GatherDistance;       // See CheckGather
 var() config float MaxSpawnWait;          // Seconds a client waits for the host to be free (see IsHostFree) before it is spawned anyway
 
 const MAP_ACTORS_PER_SECOND = 40;
+const MARKER_ICON_TEST_DISTANCE = 700;
+const BACTA_ICON_TEST_DISTANCE = 140;
 var CoopFixes Fixes;
+var bool      bBalanceHostApplied;
+var float     NextBalanceDamageLog;
 var bool      bCheckedLevel;
 var bool      bLoadedFromSave;   // See PostLoadBeginPlay, AfterSaveLoaded
 var bool      bTravelling;       // ProcessServerTravel ran: the level is going, its players leave with it (IsQuietLeave)
@@ -38,12 +42,16 @@ var bool      bAllowHostBleedOut;
 var string    TestAction;
 var float     TestTime;
 var int       TestStep;
+var float     TestFriendlyHostHealth, TestFriendlyClientHealth;
+var float     TestFriendlyHostShields, TestFriendlyClientShields;
 var ActivateItem TestPanel;
 var Pawn      TestPawn;
 var bool      bTestPanelHost;
 var byte      TestPanelType;
 var string    TestOptions;
 var SquadMarker TestMarker;
+var Actor       TestTrackerActor;
+var SceneManager TestScene;
 var Pawn        TestDownPawn, TestReviver;  // ?CoopTest=clientdown
 var vector      TestDownLoc;
 var bool    bTestResSet;
@@ -56,6 +64,7 @@ var float   NextTestCause;
 var float   NextTestEvent;
 var int     TestChainStage;
 var vector  TestHostLocation;
+var vector  VisualTestPositions[4];
 
 var array<Pawn> IncapacitatedPawns; // Pawns the clients were told are incapacitated (see SyncIncapacitated)
 
@@ -135,6 +144,9 @@ var float              MissionFailTime;
 var Turret             TestTurret;
 var vector             TestEliteLast;     // Test elite: see TestEliteTick
 var name               TestEventName;     // Test elite: the event it triggers
+var array<Actor>       WatchedSpawners;   // Diagnostics: pawn factories and dispatchers, see LogSpawners
+var array<string>      SpawnerStates;
+var bool               bSpawnersListed;
 var int                TestWalkerUp;      // Test walker: the step at which BigLift had the walker up
 var bool               bTestTargetSpawned;
 var int                TestUseStep;
@@ -197,7 +209,11 @@ var CoopEndLift EndLift;           // See CoopEndLift
 var CoopSpaceWalk SpaceWalk;       // See CoopSpaceWalk
 var CoopDoorHold DoorHold;         // See CoopDoorHold
 var CoopCheckpointReturn CheckpointReturn; // See CoopCheckpointReturn
+var CoopRecovery Recovery;                // See CoopRecovery
+var CoopRecoveryTest RecoveryTest;        // Strict recovery developer scenarios
 var CoopCaptiveTakeover CaptiveTakeover;   // See CoopCaptiveTakeover
+var CoopEpilogue Epilogue;             // See CoopEpilogue
+var CoopFinalTurrets FinalTurrets;      // See CoopFinalTurrets
 var bool bRespawningHost;          // See CheckSquadDown: the host gets a new pawn instead of the game's "load the last save"
 var CoopSight Sight;               // See CoopSight
 var CoopLobby Lobby;               // Only on the map of the lobby, see CoopLobby
@@ -218,6 +234,7 @@ var float            NextCollisionTagResend;
 var array<KarmaProp> UnblockedKarmaProps;  // See UnblockKarmaProps
 var float NextKarmaResend;
 var float NextClientsStatusLog;  // See LogClientsStatus
+
 var float LevelStartTime;
 var bool  bSlowStart;            // See StopWaitingForClients
 var float SlowStartTime, SavedTimeDilation;        // Level.TimeSeconds when the level started for everybody (see CheckIntroPositions)
@@ -242,7 +259,6 @@ var array<BeamWatch> BeamWatches;
 var int BeamLogLines;
 
 const HOST_BLEEDOUT_LOG_LINES = 20;
-const REVIVE_GRACE = 30.0;          // Seconds a client being revived may stay down past ClientBleedOutTime (IsBeingRevived)
 const BEAM_STALE_TIME = 2.0;
 const BEAM_LOG_INTERVAL = 10.0;
 const BEAM_LOG_LINES = 20;
@@ -266,6 +282,7 @@ event InitGame(string Options, out string Error)
 
 	if(ParseOption(Options, "CoopFixedSquad") != "")
 		class'CoopConfig'.default.bFixedSquad = true;
+
 
 	if(class'CoopConfig'.default.bFixedSquad)
 		Log("CoopGame: fixed squad, every client only plays its assigned squad member");
@@ -339,6 +356,8 @@ function PostBeginPlay()
  */
 function InitHelpers()
 {
+	Recovery = new class'CoopRecovery';
+	Recovery.Setup(self);
 	SevIntro = new class'CoopSevIntro';
 	SevIntro.Setup(self);
 	// Here, not with the level's other helpers: a level saves its first checkpoint (CoopPlayer.AutoSave) before those exist
@@ -747,6 +766,7 @@ event PostLogin(PlayerController NewPlayer)
 	if(CoopPlayer(NewPlayer) != None)
 	{
 		CoopPlayer(NewPlayer).LoginTime = Level.TimeSeconds;
+		CoopPlayer(NewPlayer).TakeoverTime = 0;
 		ResetMoveClock(NewPlayer, "login");
 	}
 
@@ -762,6 +782,8 @@ event PostLogin(PlayerController NewPlayer)
 		WaitForClients(NewPlayer);
 	else if(bWaitingForClients)
 		CheckClientsArrived();
+	else if(IsMap("EPILOGUE"))
+		WaitForClients(GetHost());
 
 	if(!IsHost(NewPlayer))
 	{
@@ -784,7 +806,7 @@ function ReturnToAI(Controller Exiting)
 	if(AI != None)
 		AI.Possess(P);
 
-	Log("CoopGame: save loaded: " $ P $ " of " $ Exiting.PlayerReplicationInfo.PlayerName $ " back to the AI " $ AI);
+	Log("CoopGame: " $ P $ " of " $ Exiting.PlayerReplicationInfo.PlayerName $ " returned to AI " $ AI);
 }
 
 /*
@@ -851,11 +873,10 @@ function Logout(Controller Exiting)
 		if(!IsQuietLeave())
 			Broadcast(self, Exiting.PlayerReplicationInfo.PlayerName $ " left the squad");
 
-		// A loaded save drops the clients' controllers (see AfterSaveLoaded): a squad member they played goes back to its AI and to the client
-		// again when it is back (CheckSquadTakeover)
-		if(class'CoopConfig'.default.bLoadingSave && Exiting.Pawn != None && CoopCommando(Exiting.Pawn) == None && Exiting.Pawn.ControllerClass != None)
+		// A named member returns to AI both on a real disconnect and during a save load.
+		if(Exiting.Pawn != None && CoopCommando(Exiting.Pawn) == None && Exiting.Pawn.ControllerClass != None)
 			ReturnToAI(Exiting);
-		// Remove the pawn so it doesn't stand around without a player
+		// A temporary commando has no squad role to preserve.
 		else if(Exiting.Pawn != None)
 			Exiting.Pawn.Destroy();
 	}
@@ -1052,8 +1073,9 @@ function TestTurretNear(PlayerController Host)
  * Test walker (RAS_04C): see TickTest. Its own function: TickTest is at the size limit of a function's code. True while it runs.
  */
 /*
- * Test snipeorder (RAS_03A, a client bound to Sev): the host aims at the sniper position CoopTestTag (default BridgeMarker) and presses
- * Use like the player; an AI member has to take it like in single player (SnipeNeedsClient). The host keeps looking at the position,
+ * Test snipeorder (RAS_03A, a client bound to Sev): the host aims at the weapon position CoopTestTag (default BridgeMarker; also an
+ * anti-armor position) and presses Use like the player; an AI member has to take it like in single player (SnipeNeedsClient). The events
+ * of CoopTestTrigger fire at the start, pawns tagged CoopTestWatch are logged with their health. The host keeps looking at the position,
  * screenshots on "snipeorder: shot <stage>". True while it runs.
  */
 function bool TestSnipeOrder(PlayerController Host)
@@ -1064,7 +1086,8 @@ function bool TestSnipeOrder(PlayerController Host)
 	local vector V;
 	local rotator R;
 	local int i;
-	local string MarkerTag;
+	local string MarkerTag, Events, Event1;
+	local Pawn P;
 
 	MarkerTag = ParseOption(TestOptions, "CoopTestTag");
 
@@ -1073,7 +1096,7 @@ function bool TestSnipeOrder(PlayerController Host)
 
 	foreach AllActors(class'SquadMarker', M)
 	{
-		if(M.IsA('MarkerSnipe') && string(M.Tag) ~= MarkerTag && M.Anchor != None && (Found == None || VSize(M.Anchor.Location - Host.Pawn.Location) < VSize(Found.Anchor.Location - Host.Pawn.Location)))
+		if(M.IsA('MarkerWeapon') && string(M.Tag) ~= MarkerTag && M.Anchor != None && (Found == None || VSize(M.Anchor.Location - Host.Pawn.Location) < VSize(Found.Anchor.Location - Host.Pawn.Location)))
 			Found = M;
 	}
 
@@ -1100,9 +1123,58 @@ function bool TestSnipeOrder(PlayerController Host)
 				if(FindSpawnLocation(Host.Pawn.Location, Host.Rotation, V) && C.Pawn.SetLocation(V))
 					C.ClientSetLocation(V, C.Rotation);
 			}
+
+			// The AI members come along (CoopTestBots=1): a position far from the squad is given up at once
+			if(ParseOption(TestOptions, "CoopTestBots") != "" && PlayerController(C) == None && C.Pawn != None && C.Pawn.IsA('CloneCommando'))
+			{
+				// A free spot on a circle around the host, the first ones are taken by the clients
+				for(i = 0; i < 8; i = i + 1)
+				{
+					R = rot(0,0,0);
+					R.Yaw = i * 8192;
+					V = Host.Pawn.Location + vector(R) * 200;
+
+					if(C.Pawn.SetLocation(V))
+						break;
+				}
+
+				Log("CoopTest: snipeorder: moved " $ C.Pawn $ " next to the host: " $ (i < 8) $ " " $ int(VSize(C.Pawn.Location - Host.Pawn.Location)));
+			}
 		}
 
 		Log("CoopTest: snipeorder: " $ Found $ " state " $ Found.GetStateName() $ " anchor " $ Found.Anchor $ ", host at " $ int(VSize(Host.Pawn.Location - Found.Anchor.Location)) $ " client of Sev " $ MarkerClient(Found));
+
+		// The level's events that bring the scene (GEO_04D: Spawn09 lets the spider droid out, UpdateTrackerAA enables the anti-armor position)
+		Events = ParseOption(TestOptions, "CoopTestTrigger");
+
+		while(Events != "")
+		{
+			if(InStr(Events, ",") == -1)
+			{
+				Event1 = Events;
+				Events = "";
+			}
+			else
+			{
+				Event1 = Left(Events, InStr(Events, ","));
+				Events = Mid(Events, InStr(Events, ",") + 1);
+			}
+
+			// No string to name cast: a name property set by text
+			SetPropertyText("TestEventName", Event1);
+			Log("CoopTest: snipeorder: triggering " $ TestEventName);
+			TriggerEvent(TestEventName, Host.Pawn, Host.Pawn);
+		}
+	}
+
+	// The pawns tagged CoopTestWatch (GEO_04D: SpiderDroid) and their health
+	if(ParseOption(TestOptions, "CoopTestWatch") != "")
+	{
+		foreach DynamicActors(class'Pawn', P)
+		{
+			if(string(P.Tag) ~= ParseOption(TestOptions, "CoopTestWatch"))
+				Log("CoopTest: snipeorder: " $ TestStep $ " watched " $ P $ " Loc=" $ P.Location $ " Health=" $ P.Health $ " Enemy=" $ P.Controller.Enemy);
+		}
 	}
 
 	// Looking at the position all the time: at its anchor until the order, then where the members go
@@ -1166,7 +1238,7 @@ function bool TestSnipeOrder(PlayerController Host)
 	if(TestStep == 18)
 		Log("CoopTest: snipeorder: shot taken");
 
-	if(TestStep < 24)
+	if(TestStep < ParseOptionInt("CoopTestSteps", 24))
 	{
 		TestTime = Level.TimeSeconds + 1;
 		++TestStep;
@@ -1339,6 +1411,20 @@ function bool TestAAPickup(PlayerController Host)
 	return false;
 }
 
+function TestBactaPriority(PlayerController Host)
+{
+	if(TestStep != 0 || ParseOption(TestOptions, "CoopTestPriority") == "" || Host.Pawn.Squad == None)
+		return;
+
+	TestTarget = Spawn(class'BattleDroid',,, Host.Pawn.Location + vect(0,0,200));
+	if(TestTarget != None)
+	{
+		TestTarget.bAlwaysRelevant = true;
+		Host.Pawn.Squad.SetStance(class'StanceEngageTarget', false, TestTarget);
+		Log("CoopTest: bactaicon: priority target=" $ TestTarget);
+	}
+}
+
 /*
  * Test elite: the Elite Geonosian of GEO_03C's entrance (default) or any pawn tagged CoopTestTag. The host stands CoopTestAt or 900 east
  * of CoopTestLook (the place to look at), the clients next to him; the events of CoopTestTrigger (comma separated, default
@@ -1346,6 +1432,226 @@ function bool TestAAPickup(PlayerController Host)
  * logged every half second: the tester saw the Elite fly up to the ceiling and stay there, hard to kill (0.73, 2026-11-13).
  * Screenshots on "elite: shot". True while it runs.
  */
+function bool TestTargetMark(PlayerController Host)
+{
+	local Controller C;
+	local vector Forward, Right, V;
+	local rotator Aim;
+	local int ClientIndex;
+	local Actor A;
+	local string TargetClass;
+	local Pawn SquadPawn;
+	local float ExpectedHealth;
+
+	CloseTestStartMenu(Host);
+	if(Host.Pawn == None)
+		return false;
+
+	Forward = vector(Host.Rotation);
+	Forward.Z = 0;
+	Forward = Normal(Forward);
+	Right = vect(0,0,1) Cross Forward;
+	V = Host.Pawn.Location + Forward * 600;
+	if(TestTarget != None)
+		V = TestTarget.Location;
+	Aim = rotator(V - (Host.Pawn.Location + Host.Pawn.EyePosition()));
+	if(TestStep == 4 && !(TestAction ~= "balancedamage"))
+		Aim = rotator(vect(0,0,10000));
+	Host.SetRotation(Aim);
+
+	if(TestStep == 0)
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) != None && !IsHost(C) && (C.Pawn == None || C.IsInState('CoopWatching')))
+			{
+				TestTime = Level.TimeSeconds + 0.5;
+				return true;
+			}
+		}
+
+		Host.bGodMode = true;
+		TargetClass = "BattleDroid";
+		TestTarget = Spawn(class<Pawn>(DynamicLoadObject("CTCharacters." $ TargetClass, class'Class')),,, V, rotator(-Forward));
+		if(TestTarget == None)
+		{
+			Log("CoopTest: targetmark: could not spawn the target at " $ V);
+			return false;
+		}
+
+		if(TestTarget.Controller == None && TestTarget.ControllerClass != None)
+		{
+			TestTarget.Controller = Spawn(TestTarget.ControllerClass);
+			TestTarget.Controller.Possess(TestTarget);
+		}
+		if(TestTarget.Controller != None)
+		{
+			TestTarget.Controller.SetEnemy(Host.Pawn);
+			TestTarget.Controller.bGodMode = true;
+			TestTarget.Controller.Disable('Tick');
+		}
+		if(TestAction ~= "balancedamage")
+		{
+			TestTarget.Health = 400;
+			TestTarget.SetPhysics(PHYS_None);
+			TestTarget.Disable('Tick');
+		}
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) == None || IsHost(C) || C.Pawn == None)
+				continue;
+
+			++ClientIndex;
+			V = Host.Pawn.Location - Forward * 150 + Right * (ClientIndex * 180);
+			C.Pawn.SetLocation(V);
+			C.ClientSetLocation(V, rotator(TestTarget.Location - (V + C.Pawn.EyePosition())));
+			if(TestAction ~= "balancedamage")
+				CoopPlayer(C).ClientCoopTestCommand("LookAt " $ (TestTarget.Location + vect(0,0,40)));
+			else
+				CoopPlayer(C).ClientCoopTestCommand("LookAt " $ TestTarget.Location);
+			Log("CoopTest: targetmark: client " $ ClientIndex $ " at " $ V $ " aiming at " $ TestTarget.Location);
+			C.bGodMode = true;
+		}
+		Log("CoopTest: targetmark: target " $ TestTarget $ " at " $ TestTarget.Location $ " health=" $ TestTarget.Health);
+		if(TestAction ~= "balancedamage")
+		{
+			foreach DynamicActors(class'Pawn', SquadPawn)
+			{
+				if(SquadPawn != TestTarget && SquadPawn.Controller != None && PlayerController(SquadPawn.Controller) == None && SquadPawn.Squad == Host.Pawn.Squad)
+				{
+					SquadPawn.Squad.RemoveFromSquad(SquadPawn);
+					SquadPawn.Controller.Destroy();
+				}
+			}
+		}
+	}
+	else if(TestStep >= 2 && Host.Pawn.Squad != None && Host.Pawn.Squad.CommandedEnemy != TestTarget && ((TestAction ~= "balancedamage") || (Host.Target == TestTarget && Host.TargetType == TGT_Enemy)))
+	{
+		Log("CoopTest: targetmark: before Use target=" $ Host.Target $ " type=" $ Host.TargetType $ " commanded=" $ Host.Pawn.Squad.CommandedEnemy);
+		if(TestAction ~= "balancedamage")
+			Host.Pawn.Squad.SetStance(class'StanceEngageTarget', false, TestTarget);
+		else
+			Host.Use();
+		Log("CoopTest: targetmark: after Use target=" $ Host.Target $ " type=" $ Host.TargetType $ " commanded=" $ Host.Pawn.Squad.CommandedEnemy $ " stance=" $ Host.Pawn.Squad.Stance
+			$ " effectClass=" $ Host.Pawn.Squad.GetPropertyText("EngageEffectClass"));
+		foreach DynamicActors(class'Actor', A)
+		{
+			if(InStr(Caps(string(A.Class.Name)), "HOLO") != -1 || InStr(Caps(string(A.Class.Name)), "RALLY") != -1 || InStr(Caps(string(A.Class.Name)), "ENGAGE") != -1)
+				Log("CoopTest: targetmark: effect " $ A $ " class=" $ A.Class.Name $ " base=" $ A.Base $ " owner=" $ A.Owner $ " loc=" $ A.Location $ " hidden=" $ A.bHidden);
+				if(A.Owner != None)
+					Log("CoopTest: targetmark: effect owner class=" $ A.Owner.Class.Name);
+		}
+	}
+	else if(TestStep == 7 && TestTarget != None)
+	{
+		if(TestTarget.Controller != None)
+			TestTarget.Controller.bGodMode = false;
+		if(TestAction ~= "balancedamage")
+		{
+			Host.ConsoleCommand("HoldWeapon DC17mBlaster");
+			TestTarget.TakeDamage(20, Host.Pawn, TestTarget.Location, vect(0,0,0), class'CTDamageEnergyDC17');
+		}
+		else
+			TestTarget.TakeDamage(25, Host.Pawn, TestTarget.Location, vect(0,0,0), class'CTDamageBallistic');
+		Log("CoopTest: targetmark: damaged health=" $ TestTarget.Health);
+	}
+	else if(TestAction ~= "balancedamage" && TestStep == 8)
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+			if(CoopPlayer(C) != None && !IsHost(C))
+				CoopPlayer(C).ClientCoopTestCommand("HoldWeapon DC17mSniper");
+		Host.bFire = 0;
+		Log("CoopTest: balance shot: baseline before Sev, health=" $ TestTarget.Health);
+	}
+	else if(TestAction ~= "balancedamage" && TestStep == 9)
+	{
+		Host.bFire = 0;
+		CoopPlayer(Host).StopFire(0);
+		Log("CoopTest: balance shot: baseline health=" $ TestTarget.Health $ " expected=379.00");
+	}
+	else if(TestAction ~= "balancedamage" && TestStep == 10 && ParseOption(TestOptions, "CoopTestZoom") != "")
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+			if(CoopPlayer(C) != None && !IsHost(C))
+				CoopPlayer(C).ClientCoopTestCommand("CycleZoom");
+	}
+	else if(TestAction ~= "balancedamage" && TestStep == 11)
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+			if(CoopPlayer(C) != None && !IsHost(C))
+				CoopPlayer(C).ClientCoopTestCommand("HoldFire");
+	}
+	else if(TestAction ~= "balancedamage" && TestStep == 12)
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+			if(CoopPlayer(C) != None && !IsHost(C))
+				CoopPlayer(C).ClientCoopTestCommand("ReleaseFire");
+		if(ParseOption(TestOptions, "CoopTestZoom") != "")
+			Log("CoopTest: balance shot: Sev + F zoom result health=" $ TestTarget.Health $ " expected=233.62");
+		else
+			Log("CoopTest: balance shot: Sev + F result health=" $ TestTarget.Health $ " expected=294.48");
+	}
+	else if(TestAction ~= "balancedamage" && TestStep == 13 && TestTarget != None)
+	{
+		if(Host.Pawn.Squad != None)
+		{
+			Host.Pawn.Squad.SetStance(class'StanceSearchAndDestroy', false, None);
+			Host.Pawn.Squad.CommandedEnemy = None;
+		}
+		TestTarget.TakeDamage(20, Host.Pawn, TestTarget.Location, vect(0,0,0), class'CTDamageEnergyDC17');
+		ExpectedHealth = 274.48;
+		if(ParseOption(TestOptions, "CoopTestZoom") != "")
+			ExpectedHealth = 213.62;
+		Log("CoopTest: balance shot: cleared F result health=" $ TestTarget.Health $ " expected=" $ ExpectedHealth);
+		if(Abs(TestTarget.Health - ExpectedHealth) < 0.1)
+			Log("CoopTest: balancedamage PASS");
+		else
+			Log("CoopTest: balancedamage FAIL");
+	}
+	else if(TestStep == 10 && TestTarget != None && !(TestAction ~= "balancedamage"))
+		TestTarget.TakeDamage(10000, Host.Pawn, TestTarget.Location, vect(0,0,0), class'CTDamageBallistic');
+	else if(TestAction ~= "balancedamage" && TestStep == 15 && TestTarget != None)
+		TestTarget.TakeDamage(10000, Host.Pawn, TestTarget.Location, vect(0,0,0), class'CTDamageBallistic');
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) != None && !IsHost(C))
+		{
+			if(TestTarget != None)
+			{
+				if(TestStep == 4 && !(TestAction ~= "balancedamage"))
+					CoopPlayer(C).ClientCoopTestCommand("LookAt " $ (TestTarget.Location + vect(0,0,10000)));
+				else if(TestAction ~= "balancedamage")
+					CoopPlayer(C).ClientCoopTestCommand("LookAt " $ (TestTarget.Location + vect(0,0,40)));
+				else
+					CoopPlayer(C).ClientCoopTestCommand("LookAt " $ TestTarget.Location);
+			}
+			CoopPlayer(C).ClientCoopTestCommand("TargetMarkLog");
+		}
+	}
+
+	if(TestTarget != None && Host.Pawn.Squad != None)
+		Log("CoopTest: targetmark: step=" $ TestStep $ " target=" $ Host.Target $ " type=" $ Host.TargetType $ " commanded=" $ Host.Pawn.Squad.CommandedEnemy $ " stance=" $ Host.Pawn.Squad.Stance $ " health=" $ TestTarget.Health
+			$ " targetLoc=" $ TestTarget.Location $ " hidden=" $ TestTarget.bHidden $ " drawType=" $ TestTarget.DrawType $ " physics=" $ TestTarget.Physics $ " mesh=" $ TestTarget.Mesh);
+
+	if(TestStep >= 2 && TestStep < 7 && Host.Pawn.Squad != None && Host.Pawn.Squad.CommandedEnemy != TestTarget)
+	{
+		TestTime = Level.TimeSeconds + 0.25;
+		return true;
+	}
+
+	if(TestStep < 12 || (TestAction ~= "balancedamage" && TestStep < 16))
+	{
+		if(TestAction ~= "balancedamage" && TestStep == 8)
+			TestTime = Level.TimeSeconds + 0.05;
+		else
+			TestTime = Level.TimeSeconds + 0.5;
+		++TestStep;
+		return true;
+	}
+	return false;
+}
+
 function bool TestElite(PlayerController Host)
 {
 	local Pawn P, Found;
@@ -1402,6 +1708,27 @@ function bool TestElite(PlayerController Host)
 		Log("CoopTest: elite: host at " $ Host.Pawn.Location $ ", " $ int(VSize(Look - Host.Pawn.Location)) $ " from the place to look at");
 	}
 
+	// The clients somewhere else at the start (CoopTestClientAt), back next to the host at step CoopTestClientBack (GEO_04D: the tester's
+	// client went past Door01 to the spider droid's side and came back)
+	if(ParseOption(TestOptions, "CoopTestClientAt") != "" && (TestStep == 0 || TestStep == ParseOptionInt("CoopTestClientBack", -1)))
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
+			{
+				V = vector(ParseOption(TestOptions, "CoopTestClientAt"));
+
+				if(TestStep != 0)
+					V = Host.Pawn.Location;
+
+				if(FindSpawnLocation(V, C.Rotation, V) && C.Pawn.SetLocation(V))
+					C.ClientSetLocation(V, C.Rotation);
+
+				Log("CoopTest: elite: client " $ C.Pawn $ " at " $ C.Pawn.Location);
+			}
+		}
+	}
+
 	if(Found != None)
 		Look = Found.Location;
 
@@ -1444,11 +1771,14 @@ function bool TestElite(PlayerController Host)
 	else
 		Log("CoopTest: elite: " $ TestStep $ " no " $ TagText $ " yet, Barrel=" $ Barrel);
 
+	if(ParseOption(TestOptions, "CoopTestMover") != "")
+		LogTestMover(ParseOption(TestOptions, "CoopTestMover"));
+
 	// The route of the scripted flight, 10 times a second until step 40 (CoopTestFine=1)
 	if(Found != None && ParseOption(TestOptions, "CoopTestFine") != "")
 		Log("CoopTest: elite route: " $ TestStep $ " t=" $ Level.TimeSeconds $ " z=" $ int(Found.Location.Z) $ " Phys=" $ Found.Physics $ " MoveTarget=" $ Found.Controller.MoveTarget $ " Dest=" $ Found.Controller.Destination $ " Vel=" $ Found.Velocity $ " Accel=" $ Found.Acceleration $ " Anchor=" $ Found.Anchor $ " Script=" $ ScriptedController(Found.Controller).ActionNum $ " Base=" $ Found.Base);
 
-	if(TestStep < 80)
+	if(TestStep < ParseOptionInt("CoopTestSteps", 80))
 	{
 		TestTime = Level.TimeSeconds + 0.5;
 
@@ -1479,6 +1809,48 @@ function TestEliteTick(float DeltaTime)
 			P.GetAnimParams('', Seq, Frame);
 			Log("CoopTest: elite frame t=" $ Level.TimeSeconds $ " dt=" $ DeltaTime $ " z=" $ int(P.Location.Z) $ " moved=" $ int(VSize(P.Location - TestEliteLast)) $ " anim=" $ Seq $ " " $ Frame $ " Phys=" $ P.Physics $ " Vel=" $ int(VSize(P.Velocity)) $ " CtrlAnim=" $ P.Controller.bControlAnimations $ " Weapon=" $ P.Weapon.GetStateName() $ " Target=" $ P.Controller.Target $ " Focus=" $ P.Controller.Focus $ " Rot=" $ P.Rotation);
 			TestEliteLast = P.Location;
+		}
+	}
+}
+
+// Test elite with CoopTestMover=<tag>: the movers of that tag and the triggers that move them directly, with what touches them
+// (GEO_04D: Door01 opens for the spider droid by Trigger22 and for any pawn by Trigger43)
+function LogTestMover(string MoverTag)
+{
+	local Mover M;
+	local Trigger T;
+	local Controller C;
+	local string Touch;
+	local int i;
+
+	// The clients' copies of the same movers
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
+			CoopPlayer(C).ClientCoopTestCommand("MoverLog " $ MoverTag);
+	}
+
+	foreach AllActors(class'Mover', M)
+	{
+		if(!(string(M.Tag) ~= MoverTag))
+			continue;
+
+		Log("CoopTest: elite mover: " $ TestStep $ " " $ M $ " Loc=" $ M.Location $ " State=" $ M.GetStateName() $ " KeyNum=" $ M.KeyNum $ " Opening=" $ M.bOpening $ " Delaying=" $ M.bDelaying $ " Closed=" $ M.GetPropertyText("bClosed") $ " Count=" $ M.GetPropertyText("numTriggerEvents"));
+
+		foreach AllActors(class'Trigger', T)
+		{
+			if(T.DirectTrigger != M)
+				continue;
+
+			Touch = "";
+
+			for(i = 0; i < T.Touching.Length; ++i)
+			{
+				if(Pawn(T.Touching[i]) != None)
+					Touch = Touch $ " " $ T.Touching[i];
+			}
+
+			Log("CoopTest: elite mover trigger: " $ TestStep $ " " $ T $ " Type=" $ T.TriggerType $ " Active=" $ T.bInitiallyActive $ " Collide=" $ T.bCollideActors $ " Pawns:" $ Touch);
 		}
 	}
 }
@@ -1549,10 +1921,10 @@ function bool TestWalker(PlayerController Host)
 	if(TestStep == 14)
 		TriggerEvent('AtRearOfHangar', Host.Pawn, Host.Pawn);
 
-	if(TestStep == 34)
+	if(TestStep >= 34 && TestWalkerUp == 0 && Mov.KeyNum == 2 && !Mov.bInterpolating)
 		TriggerEvent('MoveBigLift', Host.Pawn, Host.Pawn);
 
-	if(TestWalkerUp == 0 && TestStep > 34 && Mov.KeyNum == 4 && !Mov.bInterpolating)
+	if(TestWalkerUp == 0 && TestStep > 34 && Mov.KeyNum >= 4 && !Mov.bInterpolating)
 	{
 		TestWalkerUp = TestStep;
 		Log("CoopTest: walker: the walker is up at step " $ TestStep);
@@ -1562,20 +1934,35 @@ function bool TestWalker(PlayerController Host)
 	{
 		if(TestStep == TestWalkerUp + 2)
 		{
-			C.Pawn.SetLocation(TestTurret.NavPts[0].Location + vect(0,0,20));
+			V = TestTurret.Location + vect(0,210,-23);
+			C.Pawn.SetPhysics(PHYS_None);
+			C.Pawn.SetCollision(false, false, false);
+			C.Pawn.bCollideWorld = false;
+			if(!C.Pawn.SetLocation(V))
+				Log("CoopTest: walker: FAIL: client placement at " $ V $ " was rejected");
+			C.Pawn.SetBase(Mov);
+			C.Pawn.SetCollision(true, true, true);
+			C.Pawn.bCollideWorld = true;
+			C.Pawn.SetPhysics(PHYS_Walking);
 			C.ClientSetLocation(C.Pawn.Location, rotator(TestTurret.Location - C.Pawn.Location));
 
 			// The host watches from behind the client, on the lift (CoopTestWatchFrom=x,y,z offset from the cannon's place to stand),
 			// on a free spot near there: the walker and the lift's railings are in the way of a fixed point
-			V = TestTurret.NavPts[0].Location + vect(0,700,40);
+			V = TestTurret.Location + vect(0,700,40);
 
 			if(ParseOption(TestOptions, "CoopTestWatchFrom") != "")
-				V = TestTurret.NavPts[0].Location + vector(ParseOption(TestOptions, "CoopTestWatchFrom"));
+				V = TestTurret.Location + vector(ParseOption(TestOptions, "CoopTestWatchFrom"));
 
-			if(!Host.Pawn.SetLocation(V) && FindSpawnLocation(V, rotator(TestTurret.Location - V), V))
-				Host.Pawn.SetLocation(V);
+			Host.Pawn.SetPhysics(PHYS_None);
+			Host.Pawn.SetCollision(false, false, false);
+			Host.Pawn.bCollideWorld = false;
+			if(!Host.Pawn.SetLocation(V))
+				Log("CoopTest: walker: FAIL: host placement at " $ V $ " was rejected");
+			Host.Pawn.SetBase(Mov);
+			Host.Pawn.SetCollision(true, true, true);
+			Host.Pawn.bCollideWorld = true;
 
-			Log("CoopTest: walker: host at " $ Host.Pawn.Location $ ", " $ int(VSize(Host.Pawn.Location - TestTurret.Location)) $ " from the cannon");
+			Log("CoopTest: walker: host at " $ Host.Pawn.Location $ ", " $ int(VSize(Host.Pawn.Location - TestTurret.Location)) $ " from the cannon; client at " $ C.Pawn.Location $ ", " $ int(VSize(C.Pawn.Location - TestTurret.Location)));
 		}
 
 		// Looking at the cannon, the shots are taken by Shot.ps1 on "walker: shot <stage>"
@@ -1861,6 +2248,8 @@ function RestartPlayer(Controller aPlayer)
 
 	if(CP.Pawn != None && !CP.Pawn.bDeleteMe && CP.Pawn.Health > 0)
 		return; // Already alive
+	if(Recovery != None && Recovery.HoldDeadClient(CP))
+		return;
 
 	if(SpawnClient(CP))
 	{
@@ -2257,6 +2646,12 @@ function CheckLiftRides()
 
 	Host = GetHost();
 	M = HostLift(RideLeader);
+	if(M == None && EndLift != None)
+	{
+		M = EndLift.GetStartLift();
+		if(M != None)
+			RideLeader = Host;
+	}
 
 	// The host first, then the first client on a lift of the table: the one who rides takes the others along
 	if(M == None)
@@ -2475,6 +2870,9 @@ function bool SpawnClient(CoopPlayer CP)
 	// A client that plays a squad member starts as it (e.g. the next level)
 	P = FindAssignedMember(CP);
 
+	if(IsMap("EPILOGUE"))
+		P = None; // CoopEpilogue gives every client the host's eye position with independent free look
+
 	// A member picked in the lobby that joins in a scene later in this level (GEO_01B: Fixer is in the squad until his script starts): the
 	// client plays its own commando until then, and the camera flies from it to the member (CheckSceneWatch)
 	if(P != None && ((JoinsLater(P) && !SevIntro.IsSev(P)) || IsCaptiveAtStart(P)))
@@ -2500,6 +2898,9 @@ function bool SpawnClient(CoopPlayer CP)
 	// The squad member is in the level but not free yet (e.g. a script at the start of the level): wait for it a while
 	// instead of showing the client its own commando for a moment
 	P = FindAssignedMemberInLevel(CP);
+
+	if(IsMap("EPILOGUE"))
+		P = None;
 
 	if(P != None && ((JoinsLater(P) && !SevIntro.IsSev(P)) || IsCaptiveAtStart(P)))
 		P = None;
@@ -2563,11 +2964,13 @@ function bool SpawnClient(CoopPlayer CP)
 	P.SetTeamIndex(1); // Player friendly team
 	CP.Possess(P);
 	CP.PawnClass = P.Class;
+	CP.TakeoverTime = Level.TimeSeconds;
 	CP.ClientSetRotation(SpawnRotation);
 	SetPlayerDefaults(P);
 	CP.ClientCoopWeaponsQuiet(true, None);
 	P.AddDefaultInventory();
 	GiveHostWeapons(P);
+	class'CoopBalance'.static.ApplyLoadout(P, true);
 	EquipQuietly(CP, P);
 
 	if(bFlyer)
@@ -2586,6 +2989,66 @@ function bool SpawnClient(CoopPlayer CP)
 	return true;
 }
 
+function SyncCommandedEnemy()
+{
+	local PlayerController Host;
+	local Controller C;
+	local CoopPlayer CP;
+	local Actor Target;
+
+	Host = GetHost();
+	if(Host == None || Host.Pawn == None || Host.Pawn.Squad == None)
+		return;
+	Target = Host.Pawn.Squad.CommandedEnemy;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		CP = CoopPlayer(C);
+		if(CP == None || IsHost(CP))
+			continue;
+		if(CP.SentCommandedEnemy != Target || Level.TimeSeconds >= CP.NextCommandedEnemySend)
+		{
+			if(CP.SentCommandedEnemy != Target)
+				Log("CoopGame: priority target for " $ CP.PlayerReplicationInfo.PlayerName $ " is " $ Target);
+			CP.SentCommandedEnemy = Target;
+			CP.NextCommandedEnemySend = Level.TimeSeconds + 2.0;
+			CP.ClientCoopCommandedEnemy(Target);
+		}
+	}
+}
+
+event int GetFriendlyFirePercent()
+{
+	return 100;
+}
+
+function float ReduceDamage(float Damage, Pawn Injured, Pawn InstigatedBy, vector HitLocation, out vector Momentum, class<DamageType> DamageType)
+{
+	local float Scale, Result;
+	local PlayerController Host;
+	local Pawn HostPawn;
+
+	Result = Super.ReduceDamage(Damage, Injured, InstigatedBy, HitLocation, Momentum, DamageType);
+	if(TestAction ~= "friendlyfire")
+		Log("CoopTest: friendlyfire reduce input=" $ Damage $ " result=" $ Result $ " injured=" $ Injured $ " attacker=" $ InstigatedBy $ " injuredTeam=" $ Injured.TeamIndex $ " attackerTeam=" $ InstigatedBy.TeamIndex $ " god=" $ Injured.InGodMode() $ " ignore=" $ Injured.bIgnoreFriendlyFire);
+	if(Result <= 0)
+		return Result;
+
+	Host = GetHost();
+	if(Host != None)
+		HostPawn = Host.Pawn;
+	Scale = class'CoopBalance'.static.DamageScale(Injured, InstigatedBy, HostPawn);
+	if(Scale == 1.0)
+		return Result;
+
+	if(TestAction ~= "balancedamage" || Level.TimeSeconds >= NextBalanceDamageLog)
+	{
+		NextBalanceDamageLog = Level.TimeSeconds + 1.0;
+		Log("CoopBalance: damage target=" $ Injured.Class.Name $ " attacker=" $ InstigatedBy.Class.Name $ " weapon=" $ InstigatedBy.Weapon $ " type=" $ DamageType $ " scale=" $ Scale $ " before=" $ Result $ " after=" $ Result * Scale);
+	}
+	return Result * Scale;
+}
+
 /*
  * Periodic server side bookkeeping
  */
@@ -2598,6 +3061,14 @@ function Timer()
 	InitFixes();
 	CleanUpOrphans();
 	RemoveUplink();
+	CP = CoopPlayer(GetHost());
+	if(CP != None)
+		CP.ApplyHostSkin();
+	if(CP != None && CP.Pawn != None && !bBalanceHostApplied && CP.Pawn.FindInventoryType(class'DC17mBlasterAmmo') != None)
+	{
+		class'CoopBalance'.static.ApplyBossLoadout(CP.Pawn, !class'CoopConfig'.default.bLoadingSave);
+		bBalanceHostApplied = true;
+	}
 
 	if(bLoadedFromSave && GetHost() != None)
 	{
@@ -2637,6 +3108,8 @@ function Timer()
 	ListenForMissableEvents();
 	CheckMissedEvents();
 	CheckMissionFailed();
+	LogSpawners();
+	SyncCommandedEnemy();
 
 	CheckClientArrivals();
 	if(Lobby != None)
@@ -2658,6 +3131,12 @@ function Timer()
 
 	if(!bCheckedLevel)
 		CheckLevel();
+	if(Recovery != None && Recovery.bRestartRequested)
+	{
+		Recovery.bRestartRequested = false;
+		RecoveryRestart();
+		return;
+	}
 
 	CheckSquadDown();
 
@@ -2673,6 +3152,11 @@ function Timer()
 	SyncIncapacitated();
 	CheckSceneWatch();
 	CheckSquadTakeover();
+	if(Epilogue != None)
+		Epilogue.Check();
+
+	if(FinalTurrets != None)
+		FinalTurrets.Check();
 
 	if(CaptiveTakeover != None)
 		CaptiveTakeover.Check();
@@ -2684,30 +3168,30 @@ function Timer()
 	{
 		CP = CoopPlayer(C);
 
-		if(CP == None || IsHost(CP) || CP.bInBreach || CP.bIntroWatch)
+		if(CP == None)
+			continue;
+
+		if(!IsHost(CP) && CP.NetProbe != None)
+			CP.NetProbe.ServerTick();
+
+		if(IsHost(CP) || CP.bInBreach || CP.bIntroWatch)
 			continue;
 
 		if(CP.Pawn == None || CP.Pawn.bDeleteMe || (CP.Pawn.Health <= 0 && !CP.Pawn.bIncapacitated))
 		{
-			// Dead: respawn after a short delay
+			// Only an initial spawn may retry; a genuine death is handled by CoopRecovery.
 			if(CP.DeadTime == 0)
 				CP.DeadTime = Level.TimeSeconds;
-			else if(Level.TimeSeconds - CP.DeadTime >= ClientRespawnDelay)
+			else if(!CP.bHadGameplayPawn && Level.TimeSeconds - CP.DeadTime >= ClientRespawnDelay)
 				RestartPlayer(CP);
 		}
 		else if(CP.Pawn.bIncapacitated)
 		{
-			// Incapacitated: the squad doesn't revive clients so they bleed out after a while unless another player revives them
+			// CoopRecovery owns the shared 30-second incapacitation timer.
 			if(CP.IncapacitatedTime == 0)
 			{
 				CP.IncapacitatedTime = Level.TimeSeconds;
-				CP.ClientCoopMessage("You are down! Wait for another player to revive you.");
-			}
-			else if(!CP.Pawn.IsInState('Reviving') && Level.TimeSeconds - CP.IncapacitatedTime >= ClientBleedOutTime && (CaptiveTakeover == None || !CaptiveTakeover.IsCaptive(CP.Pawn)) &&
-			        (!IsBeingRevived(CP.Pawn) || Level.TimeSeconds - CP.IncapacitatedTime >= ClientBleedOutTime + REVIVE_GRACE))
-			{
-				CP.IncapacitatedTime = 0;
-				BleedOutClient(CP);
+				CP.ClientCoopMessage("You are down! Wait for a teammate to revive you.");
 			}
 		}
 		else
@@ -2772,6 +3256,26 @@ function SyncIncapacitated()
 	}
 }
 
+// Capture motion after host simulation, before the native replication pass.
+function CaptureCompletedFrame()
+{
+	local Controller MotionController;
+	local CoopPlayer MotionPlayer;
+
+	if(Level.NetMode != NM_ListenServer || Lobby != None || bWaitingForClients)
+		return;
+	for(MotionController = Level.ControllerList; MotionController != None; MotionController = MotionController.nextController)
+	{
+		MotionPlayer = CoopPlayer(MotionController);
+		if(MotionPlayer != None)
+		{
+			MotionPlayer.EnsureCoopConnectionRate();
+			if(MotionPlayer.SnapshotSender != None)
+				MotionPlayer.SnapshotSender.Update(Level.TimeSeconds);
+		}
+	}
+}
+
 /*
  * The AI sets the stance of its pawn (CurrentIdleState: relaxed, alert, berserk, on a turret...) on the server. It is not replicated
  * and it selects the breathe, walk and run animations: on clients every NPC stayed in its default stance, e.g. droids walked around
@@ -2780,6 +3284,8 @@ function SyncIncapacitated()
  */
 event Tick(float DeltaTime)
 {
+	if(!class'CoopNative'.static.HasCompletedFrameCapture())
+		CaptureCompletedFrame();
 	TurnBotsToMove(DeltaTime);
 
 	if(TestAction ~= "elite" && ParseOption(TestOptions, "CoopTestFine") != "")
@@ -2795,9 +3301,19 @@ event Tick(float DeltaTime)
 	if(bSlowStart)
 		CheckSlowStart();
 
+	if(Recovery != None)
+		Recovery.Tick(DeltaTime);
 	CheckScriptAnims();
 	SpaceWalk.Check(DeltaTime);
+
+	if(Epilogue != None)
+		Epilogue.Tick(DeltaTime);
+
+	if(FinalTurrets != None)
+		FinalTurrets.Tick(DeltaTime);
+
 	TickClientPawns();
+	TickNetProbes();
 
 	if(HostBleedOutRequests > 0 && GetHost() != None && GetHost().Pawn != None)
 		MuteHostSquadSounds(CTSquadNative(GetHost().Pawn.Squad));
@@ -2818,6 +3334,19 @@ event Tick(float DeltaTime)
 
 		if(Level.TimeSeconds >= NextIdleStateResend)
 			NextIdleStateResend = Level.TimeSeconds + 3.0;
+	}
+}
+
+function TickNetProbes()
+{
+	local Controller C;
+	local CoopPlayer CP;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		CP = CoopPlayer(C);
+		if(CP != None && !IsHost(CP) && CP.NetProbe != None)
+			CP.NetProbe.ServerFrame();
 	}
 }
 
@@ -2887,53 +3416,6 @@ function bool IsBeingRevived(Pawn P)
 	}
 
 	return false;
-}
-
-/*
- * A client nobody revived in time gets up again as the same squad member, next to the host, with full health (the user's choice,
- * 2026-11-12). Before, the member died and the client got a new commando: the dead body stayed and the squad had two of him (two Fixers),
- * and the client's camera flew off as the body fell. Without a free spot or a host: the old way.
- */
-function BleedOutClient(CoopPlayer CP)
-{
-	local PlayerController Host;
-	local Pawn P;
-	local vector Spot;
-	local rotator Dir;
-
-	P = CP.Pawn;
-	Host = GetHost();
-
-	if(Host == None || Host.Pawn == None || Host.Pawn.Health <= 0 || Host.Pawn.bIncapacitated || !FindSpawnLocation(Host.Pawn.Location, Host.Pawn.Rotation, Spot))
-	{
-		Log("CoopGame: " $ CP.PlayerReplicationInfo.PlayerName $ " bleeds out, no place next to the host");
-		P.BleedOut();
-		return;
-	}
-
-	// As CoopCheckpointReturn.RestorePlayer: GotoState skips the get-up animation, whose end would set half health later
-	P.Revive();
-	P.GotoState('');
-	P.Health = P.MaxHealth;
-
-	if(!P.SetLocation(Spot))
-	{
-		Log("CoopGame: " $ CP.PlayerReplicationInfo.PlayerName $ " got up where he lay, the spot " $ Spot $ " was refused");
-		Spot = P.Location;
-	}
-
-	Dir = rotator(Host.Pawn.Location - Spot);
-	Dir.Pitch = 0;
-	Dir.Roll = 0;
-	P.Velocity = vect(0,0,0);
-	P.Acceleration = vect(0,0,0);
-	P.SetPhysics(PHYS_Falling);
-	P.SetRotation(Dir);
-	CP.SetRotation(Dir);
-	CP.ClientSetLocation(P.Location, Dir);
-	P.ChangeAnimation();
-	CP.ClientCoopMessage("Nobody revived you in time: back with the squad");
-	Log("CoopGame: " $ CP.PlayerReplicationInfo.PlayerName $ " not revived in time, gets up as " $ P.Class.Name $ " next to the host at " $ P.Location $ " health " $ P.Health);
 }
 
 /*
@@ -3189,7 +3671,7 @@ function SyncMarkerVisibility(bool bResendAll)
 				Log("CoopGame: marker shown M=" $ M $ " client=" $ CP.PlayerReplicationInfo.PlayerName $ " shown=" $ bShown);
 
 			CP.SentMarkerFlags[i] = Flags;
-			CP.ClientCoopSetMarkerShown(M, bShown, M.Anchor);
+			CP.ClientCoopSetMarkerShown(M, bShown, M.Anchor, M.bValidSetup);
 		}
 	}
 }
@@ -3197,6 +3679,9 @@ function SyncMarkerVisibility(bool bResendAll)
 // bDisabledByAlternate is read by name: fields of Engine's native classes are not always accepted by the compiler (see CoopSight)
 function bool MarkerIsAvailable(SquadMarker M)
 {
+	if(TestAction ~= "bactaicon" && ParseOption(TestOptions, "CoopTestHideMarkers") != "")
+		return false;
+
 	if(!M.IsInState('Enabled') || M.GetPropertyText("bDisabledByAlternate") ~= "True")
 		return false;
 
@@ -3246,6 +3731,28 @@ function bool OrderDoorBreach(PlayerController Host, SquadMarker Marker, bool bC
 	return true;
 }
 
+function BroadcastCritical(string Text, float Duration)
+{
+	local Controller C;
+	local PlayerController PC;
+	local color HintColor;
+
+	HintColor.R = 153;
+	HintColor.G = 216;
+	HintColor.B = 253;
+	HintColor.A = 255;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		PC = PlayerController(C);
+
+		if(PC != None && PC.myHUD != None && Viewport(PC.Player) != None)
+			PC.myHUD.AddCriticalMessage(Text, Duration, HintColor);
+		else if(CoopPlayer(C) != None)
+			CoopPlayer(C).ClientCoopCriticalMessage(Text, Duration, HintColor);
+	}
+}
+
 function CheckGather()
 {
 	local Controller C;
@@ -3277,13 +3784,9 @@ function CheckGather()
 		if(Level.TimeSeconds >= NextGatherMessage)
 		{
 			NextGatherMessage = Level.TimeSeconds + 4;
-			Text = "Delta, gather at the door (" $ Gathered $ "/" $ Total $ ")";
-
-			for(C = Level.ControllerList; C != None; C = C.nextController)
-			{
-				if(PlayerController(C) != None)
-					PlayerController(C).ClientMessage(Text);
-			}
+			Text = "SQUAD IS WAITING FOR PLAYERS AT THE DOOR (" $ Gathered $ "/" $ Total $ ")";
+			BroadcastCritical(Text, 4.0);
+			Log("CoopGame: squad wait: " $ Text);
 		}
 
 		return;
@@ -3970,6 +4473,9 @@ function bool ShouldDelayHostBleedOut(Pawn P)
 	local PlayerController Host;
 	local bool bDelay;
 
+	if(Recovery != None)
+		return Recovery.ShouldDelayBleedOut(P);
+
 	Host = GetHost();
 
 	if(bAllowHostBleedOut || HostReviveWaitTime <= 0 || Host == None || P != Host.Pawn || !P.bIncapacitated)
@@ -4120,10 +4626,68 @@ function CheckStaleBeams()
 }
 
 // Host and every client down, nobody left to revive anybody: back to the checkpoint. Without one the game goes on as before (the level restarts)
+function Killed(Controller Killer, Controller KilledController, Pawn KilledPawn, class<DamageType> DamageType)
+{
+	if(Recovery != None)
+		Recovery.PawnDied(KilledPawn);
+	Super.Killed(Killer, KilledController, KilledPawn, DamageType);
+}
+
+function ShowRecoveryFailure(string Title, string Detail)
+{
+	local Controller C;
+	local CoopPlayer CP;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		CP = CoopPlayer(C);
+		if(CP == None)
+			continue;
+		if(IsHost(CP))
+			CP.SetRecoveryFailure(Title, Detail);
+		else
+			CP.ClientCoopRecoveryFailure(Title, Detail);
+	}
+}
+
+function RecoveryRestart()
+{
+	local PlayerController Host;
+	local bool bHostDead;
+
+	Log("CoopRecovery: restarting from the last reached checkpoint");
+	if(LoadSavedCheckpoint())
+		return;
+	Host = GetHost();
+	bHostDead = Host == None || Host.Pawn == None || Host.Pawn.bDeleteMe || (Host.Pawn.Health <= 0 && !Host.Pawn.bIncapacitated);
+	if(bHostDead && Host != None)
+	{
+		CheckpointReturn.MoveClientsBack(Host);
+		bRespawningHost = true;
+		RestartPlayer(Host);
+		bRespawningHost = false;
+	}
+	if(CheckpointReturn.Load())
+	{
+		if(Recovery != None)
+		{
+			Recovery.RestartCheckpointClients();
+			Recovery.ResetAfterRestart();
+		}
+		Host.SetPause(false);
+		Host.MenuClose();
+	}
+	else
+		CoopRestartLevel();
+}
+
 function CheckSquadDown()
 {
 	local PlayerController Host;
 	local bool bHostDead;
+
+	if(Recovery != None)
+		return;
 
 	Host = GetHost();
 
@@ -4163,6 +4727,9 @@ function CheckSquadDown()
 function CheckHostDown()
 {
 	local PlayerController Host;
+
+	if(Recovery != None)
+		return;
 
 	Host = GetHost();
 
@@ -4222,7 +4789,7 @@ function MakeMapActorsRelevant()
 			CollisionActors[i].Flags = 255; // Not known yet (see SyncMapActorCollision)
 			CollisionActors[i].Mesh = A.StaticMesh;
 
-			if(A.DrawScale3D != A.default.DrawScale3D || A.PrePivot != A.default.PrePivot || A.Skins.Length > 0 || NeedsLookSync(A))
+			if(A.DrawScale3D != A.default.DrawScale3D || A.PrePivot != A.default.PrePivot || A.Skins.Length > 0 || NeedsLookSync(A) || A.SquadMarker != None)
 				SyncedMapActors[SyncedMapActors.Length] = A;
 		}
 	}
@@ -4363,7 +4930,7 @@ function SendMapActorTo(CoopPlayer CP, int Index)
 	if(A.DrawScale3D != A.default.DrawScale3D || A.PrePivot != A.default.PrePivot || A.Skins.Length > 0)
 		CP.ClientCoopSetActorDisplay(Index, A, A.DrawScale3D.X, A.DrawScale3D.Y, A.DrawScale3D.Z, A.PrePivot, Skin0, Skin1);
 
-	if(NeedsLookSync(A))
+	if(NeedsLookSync(A) || (IsMap("EPILOGUE") && A.Base.IsA('BriefingGunship')))
 		CP.ClientCoopSetActorLook(Index, A, A.Tag, A.AmbientGlow, A.bUnlit, A.bHidden, string(A.StaticMeshInstance), A.Location.X, A.Location.Y, A.Location.Z, A.Rotation.Pitch, A.Rotation.Yaw, A.Rotation.Roll);
 
 	if(Turret(A) != None)
@@ -4377,7 +4944,7 @@ function SendMapActorTo(CoopPlayer CP, int Index)
 		if(A.NavPts.Length > 1)
 			N1 = A.NavPts[1];
 
-		CP.ClientCoopSetMarkerLink(Index, A, A.SquadMarker, N0, N1);
+		CP.ClientCoopSetMarkerLink(Index, A, A.SquadMarker, N0, N1, false, A.SquadMarker != None);
 	}
 
 	Item = ActivateItem(A);
@@ -4395,6 +4962,8 @@ function SendMapActorTo(CoopPlayer CP, int Index)
 
 		CP.ClientCoopSetPanelLinks(Index, Item, Item.SquadMarker, N0, N1, Item.bIsUsableByPlayer);
 	}
+	else if(A.SquadMarker != None && MarkerIconActor(A) == None)
+		CP.ClientCoopSetMarkerLink(Index, A, A.SquadMarker, None, None, true, true);
 }
 
 function CheckLevel()
@@ -4420,6 +4989,10 @@ function CheckLevel()
 	DoorHold.Setup(self);
 	CaptiveTakeover = new class'CoopCaptiveTakeover';
 	CaptiveTakeover.Setup(self);
+	Epilogue = new class'CoopEpilogue';
+	Epilogue.Setup(self);
+	FinalTurrets = new class'CoopFinalTurrets';
+	FinalTurrets.Setup(self);
 	Sight = new class'CoopSight';
 	Sight.Setup(self);
 	ListenToLevelRules();
@@ -4667,6 +5240,1074 @@ function string TestEnemyText()
 	return Count $ " living enemies:" $ Text;
 }
 
+function CloseTestStartMenu(PlayerController Host)
+{
+	if(ParseOption(TestOptions, "CoopTestCloseStart") == "" || Host.Player == None || Host.Player.Console == None || Host.Player.Console.CurMenu == None)
+		return;
+
+	Log("CoopTest: closing start menu " $ Host.Player.Console.CurMenu.Class.Name);
+	MenuTemplate(Host.Player.Console.CurMenu).CloseMenu();
+}
+
+function SetMoversTestView(PlayerController Host)
+{
+	local Controller C;
+	local vector V, V2;
+
+	if(ParseOption(TestOptions, "CoopTestAt") == "" || Host.Pawn == None)
+		return;
+
+	V = vector(ParseOption(TestOptions, "CoopTestAt"));
+	V2 = vector(ParseOption(TestOptions, "CoopTestLook"));
+
+	if(FindSpawnLocation(V, Host.Pawn.Rotation, V))
+		Host.Pawn.SetLocation(V);
+
+	Host.ClientSetRotation(rotator(V2 - Host.Pawn.Location));
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
+		{
+			if(FindSpawnLocation(Host.Pawn.Location, Host.Rotation, V) && C.Pawn.SetLocation(V))
+				C.ClientSetLocation(V, rotator(V2 - V));
+		}
+	}
+
+	Log("CoopTest: movers: viewpoint host " $ Host.Pawn.Location $ " look " $ V2);
+}
+
+function SetBactaTestView(PlayerController Host, ActivateItem Panel)
+{
+	local rotator R;
+	local vector V, V2, Side;
+	local Controller C;
+	local int Slot, Attempt;
+	local bool bPlaced;
+
+	R = Panel.Rotation;
+	R.Pitch = 0;
+
+	if(ParseOption(TestOptions, "CoopTestHidePlayers") != "")
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) != None && C.Pawn != None)
+				C.Pawn.bHidden = True;
+		}
+	}
+	else if(ParseOption(TestOptions, "CoopTestHideHost") != "")
+		Host.Pawn.bHidden = True;
+
+	if(ParseOption(TestOptions, "CoopTestAt") != "")
+	{
+		V = vector(ParseOption(TestOptions, "CoopTestAt"));
+
+		if(TestStep > 0)
+		{
+			V = vector(ParseOption(TestOptions, "CoopTestLook"));
+			Host.SetRotation(rotator(V - (Host.Pawn.Location + Host.Pawn.EyePosition())));
+			Host.DesiredRotation = Host.Rotation;
+
+			for(C = Level.ControllerList; C != None; C = C.nextController)
+			{
+				if(CoopPlayer(C) != None && !IsHost(C))
+					CoopPlayer(C).ClientCoopTestCommand("LookAt " $ V);
+			}
+
+			return;
+		}
+
+		if(FindSpawnLocation(V, Host.Pawn.Rotation, V2))
+			Host.Pawn.SetLocation(V2);
+
+		V = vector(ParseOption(TestOptions, "CoopTestLook"));
+		Host.ClientSetLocation(Host.Pawn.Location, rotator(V - (Host.Pawn.Location + Host.Pawn.EyePosition())));
+		Host.Pawn.SetPhysics(PHYS_None);
+		Side = vect(0,1,0) >> Host.Rotation;
+		Slot = 0;
+
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) == None || IsHost(C) || C.Pawn == None)
+				continue;
+
+			++Slot;
+
+			if(Slot % 2 == 1)
+				V2 = Host.Pawn.Location + Side * (90 * (Slot + 1));
+			else
+				V2 = Host.Pawn.Location - Side * (90 * Slot);
+
+			if(FindSpawnLocation(V2, Host.Rotation, V2))
+				C.Pawn.SetLocation(V2);
+
+			C.ClientSetLocation(C.Pawn.Location, rotator(V - (C.Pawn.Location + C.Pawn.EyePosition())));
+			C.Pawn.SetPhysics(PHYS_None);
+			CoopPlayer(C).ClientCoopTestCommand("LookAt " $ V);
+		}
+
+		return;
+	}
+
+	if(TestStep > 0)
+	{
+		Host.SetRotation(rotator(Panel.Location - (Host.Pawn.Location + Host.Pawn.EyePosition())));
+		Host.DesiredRotation = Host.Rotation;
+
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) != None && !IsHost(C))
+				CoopPlayer(C).ClientCoopTestCommand("LookAt " $ Panel.Location);
+		}
+
+		return;
+	}
+
+	V = Panel.Location + vector(R) * BACTA_ICON_TEST_DISTANCE + vect(0,0,-20);
+	Side = vect(0,1,0) >> R;
+	Host.Pawn.SetLocation(V + Side * 180);
+
+	if(ParseOption(TestOptions, "CoopTestHostClear") != "")
+		Host.Pawn.SetLocation(V + Side * 250);
+
+	Host.ClientSetLocation(Host.Pawn.Location, rotator(Panel.Location - Host.Pawn.Location));
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) == None || IsHost(C) || C.Pawn == None)
+			continue;
+
+		++Slot;
+
+		if(Slot == 1)
+			V2 = V;
+		else if(Slot % 2 == 0)
+			V2 = V + Side * (30 * Slot);
+		else
+			V2 = V - Side * (30 * (Slot - 1));
+
+		bPlaced = FindSpawnLocation(V2, C.Pawn.Rotation, V2);
+
+		if(bPlaced)
+			bPlaced = C.Pawn.SetLocation(V2);
+
+		if(!bPlaced)
+		{
+			for(Attempt = 0; Attempt < 5 && !bPlaced; ++Attempt)
+			{
+				V2 = V;
+
+				if(Attempt == 0 || Attempt == 3)
+					V2 += vector(R) * (70 * (Attempt + 1));
+				else if(Attempt == 1)
+					V2 += Side * 160;
+				else if(Attempt == 2)
+					V2 -= Side * 160;
+				else
+					V2 -= vector(R) * 100;
+
+				bPlaced = FindSpawnLocation(V2, C.Pawn.Rotation, V2);
+
+				if(bPlaced)
+					bPlaced = C.Pawn.SetLocation(V2);
+			}
+		}
+
+		if(!bPlaced)
+		{
+			Log("CoopTest: bactaicon: placement failed for " $ C.PlayerReplicationInfo.PlayerName $ " near " $ V2);
+			continue;
+		}
+
+		C.ClientSetLocation(C.Pawn.Location, rotator(Panel.Location - C.Pawn.Location));
+		CoopPlayer(C).ClientCoopTestCommand("LookAt " $ Panel.Location);
+
+		if(TestStep == 0)
+			Log("CoopTest: bactaicon: placed " $ C.PlayerReplicationInfo.PlayerName $ " at " $ C.Pawn.Location $ " dist " $ int(VSize(C.Pawn.Location - Panel.Location)));
+	}
+}
+
+function Controller TestChargeClient()
+{
+	local Controller C;
+	local CoopPlayer CP;
+	local Pawn P;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None && C.Pawn.IsA('Commando62Delta'))
+			return C;
+	}
+
+	if(ParseOption(TestOptions, "CoopTestWatch") == "")
+		return None;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		CP = CoopPlayer(C);
+
+		if(CP != None && !IsHost(C) && CoopCommando(C.Pawn) != None)
+			break;
+	}
+
+	foreach DynamicActors(class'Pawn', P)
+	{
+		if(CP != None && P.IsA('Commando62Delta') && PlayerController(P.Controller) == None)
+		{
+			Log("CoopTest: charge: forcing the start scene to release " $ P $ " to " $ CP.PlayerReplicationInfo.PlayerName);
+			TakeOver(CP, P, true);
+			break;
+		}
+	}
+
+	return None;
+}
+
+function SetPanelTestWatchers(Controller User, ActivateItem Panel)
+{
+	local PlayerController Host;
+	local Controller C;
+	local rotator R;
+	local vector V, Side, Spot;
+	local int Slot;
+
+	Host = GetHost();
+
+	if(Host == None || Host.Pawn == None || Panel == None)
+		return;
+
+	R = Panel.Rotation;
+	R.Pitch = 0;
+	Side = vect(0,1,0) >> R;
+	V = Panel.Location + vector(R) * 200 + vect(0,0,-40);
+	Spot = V + Side * 180;
+
+	if(!Host.Pawn.SetLocation(Spot) && FindSpawnLocation(Spot, Host.Pawn.Rotation, Spot))
+		Host.Pawn.SetLocation(Spot);
+
+	Host.SetRotation(rotator(Panel.Location - (Host.Pawn.Location + Host.Pawn.EyePosition())));
+
+	if(ParseOption(TestOptions, "CoopTestCloseStart") != "")
+		CloseTestStartMenu(Host);
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) == None || IsHost(C) || C == User || C.Pawn == None)
+			continue;
+
+		++Slot;
+
+		if(Slot % 2 == 0)
+			Spot = V - Side * (30 * Slot);
+		else
+			Spot = V + Side * (30 * (Slot + 1));
+
+		if(!C.Pawn.SetLocation(Spot) && FindSpawnLocation(Spot, C.Pawn.Rotation, Spot))
+			C.Pawn.SetLocation(Spot);
+
+		C.ClientSetLocation(C.Pawn.Location, rotator(Panel.Location - C.Pawn.Location));
+		CoopPlayer(C).ClientCoopTestCommand("LookAt " $ Panel.Location);
+		CoopPlayer(C).ClientCoopTestCommand("LookAt " $ Panel.Location);
+
+		if(ParseOption(TestOptions, "CoopTestCloseStart") != "")
+			CoopPlayer(C).ClientCoopTestCommand("CloseMenu");
+	}
+}
+
+function PlaceEndLiftTestPlayers(PlayerController Host, Controller C)
+{
+	if(ParseOption(TestOptions, "CoopTestClientFirst") != "")
+	{
+		if(C != None)
+		{
+			C.Pawn.SetLocation(EndLift.Gate.Location + vect(0,0,100));
+			C.ClientSetLocation(C.Pawn.Location, C.Pawn.Rotation);
+		}
+
+		if(ParseOption(TestOptions, "CoopTestCloseStart") != "")
+		{
+			CloseTestStartMenu(Host);
+
+			for(C = Level.ControllerList; C != None; C = C.nextController)
+			{
+				if(CoopPlayer(C) != None && !IsHost(C))
+					CoopPlayer(C).ClientCoopTestCommand("CloseMenu");
+			}
+		}
+
+		return;
+	}
+
+	if(ParseOption(TestOptions, "CoopTestOnLift") != "")
+		Host.Pawn.SetLocation(EndLift.Lift.Location + vect(0,0,150));
+	else
+		Host.Pawn.SetLocation(EndLift.Gate.Location + vect(0,0,100));
+}
+
+function FreezeVisualTestPlayers()
+{
+	local Controller C;
+	local int Slot;
+
+	if(ParseOption(TestOptions, "CoopTestFreeze") == "")
+		return;
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) == None || C.Pawn == None || Slot >= ArrayCount(VisualTestPositions))
+			continue;
+		if(TestStep == 0)
+			VisualTestPositions[Slot] = C.Pawn.Location;
+		else
+		{
+			C.Pawn.SetLocation(VisualTestPositions[Slot]);
+			C.ClientSetLocation(VisualTestPositions[Slot], C.Rotation);
+			if(IsHost(C))
+			{
+				C.SetRotation(rotator(TestPanel.Location - (C.Pawn.Location + C.Pawn.EyePosition())));
+				C.DesiredRotation = C.Rotation;
+			}
+			else
+				CoopPlayer(C).ClientCoopTestCommand("LookAt " $ TestPanel.Location);
+		}
+		C.Pawn.SetPhysics(PHYS_None);
+		++Slot;
+	}
+}
+
+function ActivateItem FindBactaTestPanel(PlayerController Host)
+{
+	local ActivateItem A, Panel;
+	local vector Look;
+
+	foreach DynamicActors(class'ActivateItem', A)
+	{
+		if(!A.IsA('BactaDispenser'))
+			continue;
+		Look = Host.Pawn.Location;
+		if(ParseOption(TestOptions, "CoopTestLook") != "")
+			Look = vector(ParseOption(TestOptions, "CoopTestLook"));
+		if(Panel == None || VSize(A.Location - Look) < VSize(Panel.Location - Look))
+			Panel = A;
+	}
+	return Panel;
+}
+
+function IsolateTestItemIcons(ActivateItem Panel)
+{
+	local Actor A;
+	local Pawn P;
+	local int Count, PawnCount;
+
+	if(Panel == None || ParseOption(TestOptions, "CoopTestIsolate") == "")
+		return;
+
+	foreach DynamicActors(class'Actor', A)
+	{
+		if(A != Panel && A.bDrawHUDMarkerIcon)
+		{
+			A.bDrawHUDMarkerIcon = false;
+			++Count;
+		}
+	}
+
+	foreach DynamicActors(class'Pawn', P)
+	{
+		P.bHidden = true;
+		P.SetCollision(false, false, false);
+		++PawnCount;
+	}
+
+	Log("CoopTest: interaction isolation target=" $ Panel $ " class=" $ Panel.Class.Name $ " range=" $ Panel.PlayerRange $ " host suppressed=" $ Count $ " pawns=" $ PawnCount);
+}
+
+function CheckTestMarkerIcon()
+{
+	local PlayerController Host;
+	local Controller C, C2;
+	local rotator R;
+	local vector V, V2, Look, Side;
+	local int i;
+	local float Distance, SideOffset;
+	local bool bUseNavPoint;
+	local string MarkerName, PanelName;
+	local MarkerIconActor SourceIcon;
+
+	Host = GetHost();
+
+	if(Host == None || Host.Pawn == None)
+		return;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
+			break;
+	}
+
+	if(C == None)
+	{
+		TestTime = Level.TimeSeconds + 1;
+		return;
+	}
+
+	if(TestStep == 0)
+	{
+		TestMarker = None;
+
+		foreach AllActors(class'SquadMarker', TestMarker)
+		{
+			if(string(TestMarker.Tag) ~= ParseOption(TestOptions, "CoopTestTag") || string(TestMarker.Name) ~= ParseOption(TestOptions, "CoopTestTag"))
+				break;
+		}
+
+		if(TestMarker == None || (!(string(TestMarker.Tag) ~= ParseOption(TestOptions, "CoopTestTag")) && !(string(TestMarker.Name) ~= ParseOption(TestOptions, "CoopTestTag"))))
+		{
+			Log("CoopTest: markericon: no marker " $ ParseOption(TestOptions, "CoopTestTag"));
+			TestAction = "";
+			return;
+		}
+
+		TestPanel = ActivateItem(TestMarker.Anchor);
+
+		if(ParseOption(TestOptions, "CoopTestForce") != "")
+		{
+			if(TestPanel != None)
+			{
+				TestPanel.bIsUsableByPlayer = true;
+
+				if(TestMarker.IsA('MarkerDemolition'))
+					TestPanel.GotoState('Unplaced');
+				else
+					TestPanel.GotoState('Locked');
+			}
+
+			TestMarker.GotoState('Enabled');
+		}
+
+		R = TestMarker.Rotation;
+
+		if(TestPanel != None)
+			R = TestPanel.Rotation;
+
+		R.Pitch = 0;
+		Side = vect(0,1,0) >> R;
+		Distance = MARKER_ICON_TEST_DISTANCE;
+		SideOffset = 90;
+
+		if(ParseOption(TestOptions, "CoopTestNear") != "" && TestPanel != None)
+		{
+			Distance = TestPanel.PlayerRange * 0.8;
+			SideOffset = 12;
+		}
+
+		V = TestMarker.Location + vector(R) * Distance;
+		bUseNavPoint = TestPanel != None && TestPanel.NavPts.Length > 0;
+		if(bUseNavPoint)
+		{
+			if(ParseOption(TestOptions, "CoopTestNear") != "")
+				V = TestPanel.NavPts[0].Location;
+			else
+				V = TestPanel.NavPts[0].Location + vector(R) * Distance;
+		}
+		IsolateTestItemIcons(TestPanel);
+
+		if(ParseOption(TestOptions, "CoopTestAt") != "")
+			V = vector(ParseOption(TestOptions, "CoopTestAt"));
+
+		Look = TestMarker.Location;
+
+		if(TestPanel != None)
+			Look = TestPanel.Location;
+
+		if(ParseOption(TestOptions, "CoopTestLook") != "")
+			Look = vector(ParseOption(TestOptions, "CoopTestLook"));
+
+		V2 = V;
+
+		if(bUseNavPoint)
+			Host.Pawn.SetLocation(V2);
+		else if(FindSpawnLocation(V2, Host.Pawn.Rotation, V2))
+			Host.Pawn.SetLocation(V2);
+		if(ParseOption(TestOptions, "CoopTestFreeze") != "")
+			Host.Pawn.SetPhysics(PHYS_None);
+
+		Host.ClientSetLocation(Host.Pawn.Location, rotator(Look - Host.Pawn.Location));
+		Host.bGodMode = true;
+		Host.Pawn.bHidden = true;
+
+		i = 0;
+
+		for(C2 = Level.ControllerList; C2 != None; C2 = C2.nextController)
+		{
+			if(CoopPlayer(C2) == None || IsHost(C2) || C2.Pawn == None)
+				continue;
+
+			++i;
+
+			if(i % 2 == 1)
+				V2 = V + Side * (SideOffset * (i + 1));
+			else
+				V2 = V - Side * (SideOffset * i);
+
+			if(bUseNavPoint)
+				C2.Pawn.SetLocation(V2);
+			else if(FindSpawnLocation(V2, C2.Pawn.Rotation, V2))
+				C2.Pawn.SetLocation(V2);
+			if(ParseOption(TestOptions, "CoopTestFreeze") != "")
+				C2.Pawn.SetPhysics(PHYS_None);
+
+			C2.ClientSetLocation(C2.Pawn.Location, rotator(Look - C2.Pawn.Location));
+			CoopPlayer(C2).ClientCoopTestCommand("LookAt " $ Look);
+
+			if(ParseOption(TestOptions, "CoopTestCloseStart") != "")
+				CoopPlayer(C2).ClientCoopTestCommand("CloseMenu");
+
+			C2.bGodMode = true;
+			C2.Pawn.bHidden = true;
+
+			if(TestMarker.IsA('MarkerGetBacta'))
+				C2.Pawn.Health = 60;
+
+			Log("CoopTest: markericon: placed " $ C2.PlayerReplicationInfo.PlayerName $ " at " $ C2.Pawn.Location $ " dist " $ int(VSize(C2.Pawn.Location - TestMarker.Location)));
+		}
+
+		if(TestMarker.IsA('MarkerGetBacta'))
+			Host.Pawn.Health = 60;
+
+		CloseTestStartMenu(Host);
+		MarkerName = string(TestMarker.Name);
+
+		Log("CoopTest: markericon: baseline " $ MarkerName $ " state " $ TestMarker.GetStateName() $ " active " $ TestMarker.bMarkerActive $ " available " $ MarkerIsAvailable(TestMarker) $ " panel " $ TestPanel);
+
+		if(TestPanel != None)
+			Log("CoopTest: markericon: panel baseline " $ TestPanel $ " state " $ TestPanel.GetStateName() $ " activating " $ TestPanel.bActivating $ " used " $ TestPanel.bUsed);
+	}
+
+	if(TestStep == 1)
+	{
+		Look = TestMarker.Location;
+
+		if(TestPanel != None)
+			Look = TestPanel.Location;
+
+		if(ParseOption(TestOptions, "CoopTestLook") != "")
+			Look = vector(ParseOption(TestOptions, "CoopTestLook"));
+
+		for(C2 = Level.ControllerList; C2 != None; C2 = C2.nextController)
+		{
+			if(CoopPlayer(C2) != None && !IsHost(C2) && C2.Pawn != None)
+			{
+				CoopPlayer(C2).ClientCoopTestCommand("LookAt " $ Look);
+				if(ParseOption(TestOptions, "CoopTestIsolate") != "")
+					CoopPlayer(C2).ClientCoopTestCommand("IsolateLookedItem");
+				CoopPlayer(C2).ClientCoopTestCommand("MarkerIcons");
+			}
+		}
+
+		for(i = 0; i < TestMarker.MaxMembers && i < ArrayCount(TestMarker.Participants); ++i)
+		{
+			SourceIcon = TestMarker.Participants[i].IconActor;
+
+			if(SourceIcon != None)
+				Log("CoopTest: markericon: host icon " $ i $ " " $ SourceIcon $ " mesh " $ SourceIcon.StaticMesh $ " at " $ SourceIcon.Location $ " hidden " $ SourceIcon.bHidden);
+		}
+	}
+
+	if(TestStep == 2)
+	{
+		MarkerName = string(TestMarker.Tag);
+		CoopPlayer(C).ClientCoopTestCommand("UseMarker " $ MarkerName);
+
+		if(TestPanel != None)
+		{
+			PanelName = string(TestPanel.Tag);
+
+			CoopPlayer(C).ClientCoopTestCommand("UsePanel " $ PanelName);
+		}
+	}
+
+	Log("CoopTest: markericon: step " $ TestStep $ " marker " $ TestMarker $ " state " $ TestMarker.GetStateName() $ " active " $ TestMarker.bMarkerActive $ " hostDist " $ int(VSize(Host.Pawn.Location - TestMarker.Location)) $ " clientDist " $ int(VSize(C.Pawn.Location - TestMarker.Location)) $ " hostTarget " $ Host.Target $ " hostMarker " $ Host.TargetMarker $ " hostType " $ Host.TargetType $ " panelDist " $ int(VSize(Host.Pawn.Location - TestPanel.Location)) $ " range " $ TestPanel.PlayerRange);
+	Log("CoopTest: markericon: host native setup " $ TestMarker.bSetupPhase $ " valid " $ TestMarker.bValidSetup $ " always " $ TestMarker.AlwaysVisible $ " hidden " $ TestMarker.bHidden $ " alpha " $ TestMarker.CurrentAlpha $ " morph " $ TestMarker.CurrentMorph $ " radius " $ TestMarker.TargetingRadius $ " distance " $ TestMarker.TargetingDistance);
+
+	if(TestPanel != None)
+		Log("CoopTest: markericon: panel step " $ TestStep $ " " $ TestPanel $ " state " $ TestPanel.GetStateName() $ " activating " $ TestPanel.bActivating $ " used " $ TestPanel.bUsed);
+
+	for(C2 = Level.ControllerList; C2 != None; C2 = C2.nextController)
+	{
+		if(CoopPlayer(C2) != None && !IsHost(C2))
+		{
+			if(ParseOption(TestOptions, "CoopTestIsolate") != "")
+				CoopPlayer(C2).ClientCoopTestCommand("IsolateLookedItem");
+			CoopPlayer(C2).ClientCoopTestCommand("MarkerIcons");
+		}
+	}
+
+	if(TestStep < 4)
+	{
+		TestTime = Level.TimeSeconds + 3;
+		++TestStep;
+	}
+	else
+		TestAction = "";
+}
+
+function LogFinalTurretState()
+{
+	local Controller C;
+	local CoopPlayer CP;
+	local Pawn P;
+	local Turret T;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		CP = CoopPlayer(C);
+
+		if(CP != None && CP.Pawn != None)
+			Log("CoopTest: finalturrets: player " $ CP.PlayerReplicationInfo.PlayerName $ " pawn " $ CP.Pawn $ " class " $ CP.Pawn.Class.Name $ " controller " $ CP.Pawn.Controller $ " state " $ CP.GetStateName() $ " watched " $ CP.WatchedMember $ " machine " $ CP.Machine $ " squad " $ CP.Pawn.Squad $ " health " $ CP.Pawn.Health $ " loc " $ CP.Pawn.Location);
+	}
+
+	foreach DynamicActors(class'Pawn', P)
+	{
+		if(P.IsA('Commando07Delta') || P.IsA('Commando40Delta') || P.IsA('Commando62Delta'))
+			Log("CoopTest: finalturrets: member " $ P $ " tag " $ P.Tag $ " controller " $ P.Controller $ " action " $ TestActionString(P) $ " squad " $ P.Squad $ " health " $ P.Health $ " physics " $ P.Physics $ " loc " $ P.Location);
+	}
+
+	foreach AllActors(class'Turret', T)
+	{
+		if(WookieeHeavyTurret(T) != None)
+			Log("CoopTest: finalturrets: turret " $ T $ " tag " $ T.Tag $ " event " $ T.ControlEvent $ " gunner " $ T.Gunner $ " reserved " $ T.ReservedBy $ " usable " $ T.bPlayerUsable);
+	}
+}
+
+function CheckTestFinalTurrets()
+{
+	local PlayerController Host;
+	local Controller C;
+	local Actor A;
+	local Turret T;
+	local name EventName;
+	local string TargetTag;
+
+	Host = GetHost();
+
+	if(Host == None || Host.Pawn == None)
+		return;
+
+	EventName = '';
+	TargetTag = "";
+
+	if(TestStep == 0)
+		EventName = '07AtTurret';
+	else if(TestStep == 12)
+		EventName = '40AtTurret';
+	else if(TestStep == 24)
+		EventName = '62AtTurret';
+	else if(TestStep == 36)
+	{
+		foreach AllActors(class'Turret', T)
+		{
+			if(WookieeHeavyTurret(T) != None && T.bPlayerUsable)
+			{
+				if(T.NavPts.Length > 0 && T.NavPts[0] != None)
+					Host.Pawn.SetLocation(T.NavPts[0].Location);
+				else
+					Host.Pawn.SetLocation(T.Location + vect(120,0,0));
+
+				Host.SetRotation(T.Rotation);
+				CoopPlayer(Host).ServerCoopUseTurret(T);
+				break;
+			}
+		}
+	}
+	else if(TestStep == 38)
+	{
+		foreach AllActors(class'Actor', A, 'target38')
+		{
+			for(C = Level.ControllerList; C != None; C = C.nextController)
+			{
+				if(CoopPlayer(C) != None && !IsHost(C))
+				{
+					CoopPlayer(C).ClientCoopTestCommand("AimTurretAt " $ A.Location);
+					CoopPlayer(C).ClientCoopTestCommand("HoldFire");
+				}
+			}
+		}
+	}
+	else if(TestStep == 48)
+	{
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) != None && !IsHost(C))
+				CoopPlayer(C).ClientCoopTestCommand("ReleaseFire");
+		}
+	}
+	else if(TestStep == 49 || TestStep == 52 || TestStep == 55)
+	{
+		foreach AllActors(class'Actor', A)
+		{
+			if((TestStep == 49 && A.Tag == 'target38') || (TestStep == 52 && A.Tag == 'target38b') || (TestStep == 55 && A.Tag == 'target38c'))
+				Log("CoopTest: finalturrets: target health before scripted kill " $ A $ " " $ A.GetPropertyText("Health"));
+		}
+	}
+	else if(TestStep == 50)
+		TargetTag = "target38";
+	else if(TestStep == 53)
+		TargetTag = "target38b";
+	else if(TestStep == 56)
+		TargetTag = "target38c";
+	else if(TestStep == 60)
+		EventName = 'MakeBigBoom';
+
+	if(EventName != '')
+	{
+		Log("CoopTest: finalturrets: triggering " $ EventName);
+		TriggerEvent(EventName, Host.Pawn, Host.Pawn);
+	}
+
+	if(TargetTag != "")
+	{
+		foreach AllActors(class'Actor', A)
+		{
+			if(string(A.Tag) ~= TargetTag)
+			{
+				Log("CoopTest: finalturrets: damaging " $ A);
+				A.TakeDamage(100000, Host.Pawn, A.Location, vect(0,0,0), class'DamageType');
+			}
+		}
+	}
+
+	LogFinalTurretState();
+
+	if(TestStep < 150)
+	{
+		TestTime = Level.TimeSeconds + 1;
+		++TestStep;
+		return;
+	}
+
+	TestAction = "";
+}
+
+function CheckTestMeshInfo()
+{
+	local StaticMeshActor A;
+	local Controller C;
+	local string Filter;
+
+	Filter = Caps(ParseOption(TestOptions, "CoopTestTag"));
+
+	foreach AllActors(class'StaticMeshActor', A)
+	{
+		if(Filter == "" || InStr(Caps(string(A.StaticMesh)), Filter) != -1)
+			Log("CoopTest: meshinfo: server " $ TestStep $ " " $ A $ " mesh " $ A.StaticMesh $ " loc " $ A.Location $ " pivot " $ A.PrePivot $ " scale " $ A.DrawScale $ " scale3D " $ A.DrawScale3D $ " rot " $ A.Rotation $ " phys " $ A.Physics $ " role " $ A.RemoteRole $ " static " $ A.bStatic $ " nodelete " $ A.bNoDelete $ " hidden " $ A.bHidden $ " base " $ A.Base $ " instance " $ A.StaticMeshInstance);
+	}
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) != None && !IsHost(C))
+			CoopPlayer(C).ClientCoopTestCommand("MeshLog " $ Filter);
+	}
+
+	if(TestStep < 3)
+	{
+		TestTime = Level.TimeSeconds + 2;
+		++TestStep;
+	}
+	else
+		TestAction = "";
+}
+
+function CheckTestMatinee()
+{
+	local PlayerController Host;
+	local Controller C;
+	local Trigger T;
+	local vector V, V2;
+
+	Host = GetHost();
+
+	if(Host == None || Host.Pawn == None)
+		return;
+
+	if(TestStep == 0)
+	{
+		TestScene = None;
+
+		foreach AllActors(class'SceneManager', TestScene)
+		{
+			if(string(TestScene.Tag) ~= "WookieeFlyBy")
+				break;
+		}
+
+		if(TestScene == None)
+		{
+			Log("CoopTest: matinee: no WookieeFlyBy scene");
+			TestAction = "";
+			return;
+		}
+
+		foreach DynamicActors(class'Actor', TestTrackerActor)
+		{
+			if(TestTrackerActor.IsA('WookieeDropship'))
+				break;
+		}
+
+		if(TestTrackerActor == None)
+		{
+			Log("CoopTest: matinee: no WookieeDropship");
+			TestAction = "";
+			return;
+		}
+
+		V = Host.Pawn.Location;
+
+		foreach AllActors(class'Trigger', T)
+		{
+			if(T.Event == TestScene.Tag)
+			{
+				V = T.Location;
+				break;
+			}
+		}
+
+		V2 = V;
+
+		if(FindSpawnLocation(V2, Host.Pawn.Rotation, V2))
+			Host.Pawn.SetLocation(V2);
+
+		Host.ClientSetLocation(Host.Pawn.Location, rotator(TestTrackerActor.Location - Host.Pawn.Location));
+		Host.Pawn.bHidden = true;
+		CloseTestStartMenu(Host);
+
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) == None || IsHost(C) || C.Pawn == None)
+				continue;
+
+			V2 = V;
+
+			if(FindSpawnLocation(V2, C.Pawn.Rotation, V2))
+				C.Pawn.SetLocation(V2);
+
+			C.ClientSetLocation(C.Pawn.Location, rotator(TestTrackerActor.Location - C.Pawn.Location));
+			CoopPlayer(C).ClientCoopTestCommand("LookAt " $ TestTrackerActor.Location);
+			CoopPlayer(C).ClientCoopTestCommand("CloseMenu");
+			C.Pawn.bHidden = true;
+		}
+	}
+
+	if(TestStep == 1)
+	{
+		Log("CoopTest: matinee: triggering " $ TestScene);
+		TestScene.Trigger(self, Host.Pawn);
+	}
+
+	CloseTestStartMenu(Host);
+
+	if(TestTrackerActor != None)
+		Log("CoopTest: matinee: step " $ TestStep $ " host scene " $ TestScene $ " running " $ TestScene.GetPropertyText("bIsRunning") $ " started " $ TestScene.GetPropertyText("bIsSceneStarted") $ " time " $ TestScene.GetPropertyText("CurrentTime") $ " pct " $ TestScene.GetPropertyText("PctSceneComplete") $ " total " $ TestScene.GetPropertyText("TotalSceneTime") $ " ship " $ TestTrackerActor $ " loc " $ TestTrackerActor.Location $ " rot " $ TestTrackerActor.Rotation $ " physics " $ TestTrackerActor.Physics);
+	else
+		Log("CoopTest: matinee: step " $ TestStep $ " host scene " $ TestScene $ " ship None");
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) != None && !IsHost(C))
+		{
+			if(ParseOption(TestOptions, "CoopTestCloseStart") != "")
+				CoopPlayer(C).ClientCoopTestCommand("CloseMenu");
+
+			CoopPlayer(C).ClientCoopTestCommand("MatineeLog WookieeFlyBy");
+		}
+	}
+
+	if(TestStep < 25)
+	{
+		TestTime = Level.TimeSeconds + 1;
+		++TestStep;
+	}
+	else
+		TestAction = "";
+}
+
+function CheckTestHud()
+{
+	local PlayerController Host;
+	local Controller C;
+	local NavigationPoint NavIt;
+	local vector V;
+
+	Host = GetHost();
+
+	if(Host == None || Host.Pawn == None || Host.Helmet == None)
+		return;
+
+	if(TestStep == 0 || TestStep == 2)
+	{
+		if(TestStep == 0 && ParseOption(TestOptions, "CoopTestCloseStart") != "")
+			CloseTestStartMenu(Host);
+
+		if(TestStep == 2 && TestTrackerActor != None)
+		{
+			Host.Helmet.ShowActorObjectiveTracker(TestTrackerActor);
+			Log("CoopTest: tracker host show True actor " $ TestTrackerActor $ " target " $ TestTrackerActor.Location $ " pawn " $ Host.Pawn.Location $ " view " $ Host.Rotation);
+		}
+
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) == None || IsHost(C))
+				continue;
+
+			if(ParseOption(TestOptions, "CoopTestClientRes") != "")
+				CoopPlayer(C).ClientCoopTestCommand("SETRES " $ TestResText(ParseOption(TestOptions, "CoopTestClientRes")));
+
+			if(TestStep == 0 && ParseOption(TestOptions, "CoopTestCloseStart") != "")
+				CoopPlayer(C).ClientCoopTestCommand("CloseMenu");
+
+			if(TestStep == 2)
+			{
+				CoopPlayer(C).ClientCoopTestCommand("HudNames");
+				CoopPlayer(C).ClientCoopTestCommand("TrackerLog");
+			}
+		}
+	}
+	else if(TestStep == 1)
+	{
+		for(NavIt = Level.NavigationPointList; NavIt != None; NavIt = NavIt.nextNavigationPoint)
+		{
+			if(VSize(NavIt.Location - Host.Pawn.Location) > 1000 && VSize(NavIt.Location - Host.Pawn.Location) < 3000)
+				break;
+		}
+
+		Log("CoopTest: hud: host tracker -> " $ NavIt);
+
+		if(NavIt != None)
+		{
+			TestTrackerActor = NavIt;
+			Host.Helmet.ShowActorObjectiveTracker(NavIt);
+		}
+	}
+	else if(TestStep == 3)
+	{
+		V = Host.Helmet.ObjectivePosition;
+
+		if(Host.Helmet.ObjectiveActor != None)
+			V = Host.Helmet.ObjectiveActor.Location;
+
+		Log("CoopTest: tracker host settled actor " $ Host.Helmet.ObjectiveActor $ " target " $ V);
+
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+		{
+			if(CoopPlayer(C) != None && !IsHost(C))
+				CoopPlayer(C).ClientCoopTestCommand("TrackerLog");
+		}
+	}
+	else if(TestStep == 4)
+	{
+		Log("CoopTest: hud: host tracker hidden");
+		Host.Helmet.HideObjectiveTracker();
+	}
+
+	if(TestStep < 5)
+	{
+		TestTime = Level.TimeSeconds + 10;
+		++TestStep;
+	}
+	else
+		TestAction = "";
+}
+
+function TestPlaceDownObserver(Controller Observer, Pawn Target, vector Offset)
+{
+	local vector V;
+	local rotator R;
+
+	if(Observer == None || Observer.Pawn == None || Target == None)
+		return;
+	V = Target.Location + Offset;
+	R = rotator(Target.Location - (V + Observer.Pawn.EyePosition()));
+	if(!Observer.Pawn.SetLocation(V) && FindSpawnLocation(V, R, V))
+		Observer.Pawn.SetLocation(V);
+	Observer.ClientSetLocation(Observer.Pawn.Location, R);
+	Observer.Pawn.SetPhysics(PHYS_None);
+	Observer.Pawn.SetCollision(False, False, False);
+	if(CoopPlayer(Observer) != None && !IsHost(Observer))
+		CoopPlayer(Observer).ClientCoopTestCommand("LookAt " $ Target.Location);
+	Log("CoopTest: down observer " $ Observer.Pawn $ " at " $ Observer.Pawn.Location $ " watching " $ Target $ " at " $ Target.Location);
+}
+
+function TestLogDownPose(Pawn P, string Label)
+{
+	local name Seq;
+	local float Frame;
+
+	if(P == None)
+		return;
+	P.GetAnimParams('', Seq, Frame);
+	Log("CoopTest: " $ Label $ " pose anim=" $ Seq $ " frame=" $ Frame $ " physics=" $ P.Physics
+		$ " loc=" $ P.Location $ " rotation=" $ P.Rotation $ " prePivot=" $ P.PrePivot $ " mesh=" $ P.Mesh);
+}
+
+function TestLogClientDownPoses()
+{
+	local Controller C;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+		if(CoopPlayer(C) != None && !IsHost(C))
+			CoopPlayer(C).ClientCoopTestCommand("DownPoseLog");
+}
+
+function TestPlaceClientDownObservers(PlayerController Host, Pawn Down)
+{
+	local Controller C;
+
+	TestPlaceDownObserver(Host, Down, vect(300,-220,0));
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+	{
+		if(CoopPlayer(C) == None || IsHost(C) || C.Pawn == None)
+			continue;
+		if(C.Pawn != Down)
+			TestPlaceDownObserver(C, Down, vect(300,220,0));
+		CoopPlayer(C).ClientCoopTestCommand("DownPoseLog");
+	}
+}
+
+function TestPlaceHostDownObservers(PlayerController Host)
+{
+	local Controller C;
+
+	for(C = Level.ControllerList; C != None; C = C.nextController)
+		if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
+			TestPlaceDownObserver(C, Host.Pawn, vect(300,0,0));
+}
+
+function TestNpcDown(PlayerController Host)
+{
+	local Controller C;
+
+	if(TestStep == 0)
+	{
+		foreach DynamicActors(class'Pawn', TestDownPawn)
+			if(TestDownPawn.IsA('CloneCommando') && AIController(TestDownPawn.Controller) != None && TestDownPawn.Health > 0 && TestDownPawn.Physics == PHYS_Walking)
+				break;
+		if(TestDownPawn == None)
+			return;
+		TestPlaceDownObserver(Host, TestDownPawn, vect(300,0,0));
+		for(C = Level.ControllerList; C != None; C = C.nextController)
+			if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
+				TestPlaceDownObserver(C, TestDownPawn, vect(300,0,0));
+		TestDownPawn.TakeDamage(1000, None, TestDownPawn.Location, vect(0,0,0), class'CTDamageBallistic');
+		TestLogDownPose(TestDownPawn, "npcdown: host");
+		TestTime = Level.TimeSeconds + 4;
+		++TestStep;
+		return;
+	}
+	else if(TestStep == 1)
+	{
+		TestLogDownPose(TestDownPawn, "npcdown: settled");
+		TestLogClientDownPoses();
+	}
+}
+
 function TickTest()
 {
 	local PlayerController Host;
@@ -4723,6 +6364,26 @@ function TickTest()
 
 	Host = GetHost();
 	Log("CoopTest: Executing step " $ TestStep $ " of '" $ TestAction $ "'");
+	if(class'CoopBalanceTest'.static.IsScenario(TestAction))
+	{
+		if(class'CoopBalanceTest'.static.Run(self))
+			TestAction = "";
+		return;
+	}
+	if(class'CoopRecoveryTest'.static.IsScenario(TestAction))
+	{
+		if(RecoveryTest == None)
+		{
+			CloseTestStartMenu(Host);
+			RecoveryTest = new class'CoopRecoveryTest';
+			RecoveryTest.Setup(self, TestAction);
+		}
+		RecoveryTest.Check();
+		return;
+	}
+
+	if(TestStep == 0)
+		CloseTestStartMenu(Host);
 
 	if(TestAction ~= "travel")
 	{
@@ -5243,7 +6904,8 @@ function TickTest()
 		// 0 = hurt the client and move it in front of the panel, 1..20 = log health and panel state every second
 		for(C = Level.ControllerList; C != None; C = C.nextController)
 		{
-			if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
+			if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None &&
+			   (TestPanelType > 1 || C.Pawn.IsA('Commando40Delta')) && (TestPanelType != 5 || C.Pawn.IsA('Commando62Delta')))
 				break;
 		}
 
@@ -5306,6 +6968,11 @@ function TickTest()
 
 			if(C == Host)
 				C.SetRotation(R);
+			else
+				CoopPlayer(C).ClientCoopTestCommand("LookAt " $ TestPanel.Location);
+
+			if(ParseOption(TestOptions, "CoopTestWatch") != "")
+				SetPanelTestWatchers(C, TestPanel);
 
 			Log("CoopTest: panel: " $ TestPanel $ " at " $ TestPanel.Location $ " client at " $ C.Pawn.Location);
 		}
@@ -5313,6 +6980,15 @@ function TickTest()
 		{
 			Log("CoopTest: panel: Health=" $ C.Pawn.Health $ " ClientState=" $ C.GetStateName() $ " TargetType=" $ CoopPlayer(C).TargetType $ " Target=" $ CoopPlayer(C).Target $ " Weapon=" $ C.Pawn.Weapon $ " HandSignalTarget=" $ CoopPlayer(C).HandSignalTarget $ " Activating=" $ TestPanel.bActivating $ " Used=" $ TestPanel.bUsed $ " PanelState=" $ TestPanel.GetStateName() $ " Fraction=" $ TestPanel.FractionComplete);
 		}
+
+		if(TestStep == 2 && CoopPlayer(C) != None && !IsHost(C))
+			CoopPlayer(C).ClientCoopTestCommand("LookAt " $ TestPanel.Location);
+
+		if(TestStep == 4 && CoopPlayer(C) != None && !IsHost(C) && ParseOption(TestOptions, "CoopTestUse") != "")
+			CoopPlayer(C).ClientCoopTestCommand("UseLooked");
+
+		if(TestStep == 16 && CoopPlayer(C) != None && !IsHost(C) && ParseOption(TestOptions, "CoopTestUse") != "")
+			CoopPlayer(C).ClientCoopTestCommand("StopPanel");
 
 		if(TestStep < 20)
 		{
@@ -5514,6 +7190,18 @@ function TickTest()
 			{
 				if(string(A2.Tag) ~= ParseOption(TestOptions, "CoopTestEvent"))
 					A2.Trigger(self, Host.Pawn);
+			}
+		}
+
+		if(TestStep == 20 && ParseOption(TestOptions, "CoopTestFreeLook") != "")
+		{
+			R = Host.Rotation;
+			R.Yaw += 16384;
+
+			for(C = Level.ControllerList; C != None; C = C.nextController)
+			{
+				if(CoopPlayer(C) != None && !IsHost(C) && CoopPlayer(C).PlayerReplicationInfo.PlayerName ~= "Client1")
+					CoopPlayer(C).ClientCoopTestCommand("LookAt " $ (Host.Pawn.Location + vector(R) * 1000));
 			}
 		}
 
@@ -5813,11 +7501,7 @@ function TickTest()
 	{
 		// The first client places the charge with tag CoopTestPanelTag and detonates it (keys in its window, test script);
 		// the server side state of the client is logged every 0.5 s
-		for(C = Level.ControllerList; C != None; C = C.nextController)
-		{
-			if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
-				break;
-		}
+		C = TestChargeClient();
 
 		if(C == None)
 		{
@@ -5897,7 +7581,7 @@ function TickTest()
 
 			foreach DynamicActors(class'ActivateItem', A)
 			{
-				if(string(A.Tag) ~= ParseOption(TestOptions, "CoopTestPanelTag"))
+				if(string(A.Tag) ~= ParseOption(TestOptions, "CoopTestPanelTag") || string(A.Name) ~= ParseOption(TestOptions, "CoopTestPanelTag"))
 					TestPanel = A;
 			}
 
@@ -5925,6 +7609,13 @@ function TickTest()
 			C.ClientSetLocation(C.Pawn.Location, R);
 			C.ClientSetRotation(R);
 			C.bGodMode = true;
+
+			if(ParseOption(TestOptions, "CoopTestWatch") != "")
+				SetPanelTestWatchers(C, TestPanel);
+
+			if(ParseOption(TestOptions, "CoopTestCloseStart") != "")
+				CoopPlayer(C).ClientCoopTestCommand("CloseMenu");
+
 			Log("CoopTest: charge: " $ C.PlayerReplicationInfo.PlayerName $ " at " $ TestPanel $ " State=" $ TestPanel.GetStateName());
 		}
 
@@ -5933,8 +7624,8 @@ function TickTest()
 		// CoopTestUse: holds Use on the panel without keys in the window
 		if(ParseOption(TestOptions, "CoopTestUse") != "")
 		{
-			if(TestStep == 4)
-				CoopPlayer(C).ClientCoopTestCommand("UsePanel " $ ParseOption(TestOptions, "CoopTestPanelTag"));
+			if(TestStep >= 4 && TestStep <= 12 && !TestPanel.bActivating && !TestPanel.bActivated && !C.IsInState('UsingItem'))
+				CoopPlayer(C).ClientCoopTestUsePanel(TestPanel);
 
 			if(TestStep == 30)
 				CoopPlayer(C).ClientCoopTestCommand("StopPanel");
@@ -6092,12 +7783,16 @@ function TickTest()
 	else if(TestAction ~= "turret")
 	{
 		// The first client mans the nearest player turret at step 3 (as if it pressed use), fires from step 6 to 9 (CoopTestFireKey is
-		// pressed by the test script), leaves at step 14; turret, weapon and projectiles are logged every second
+		// pressed by the test script), leaves at step 14; turret, weapon and projectiles are logged every second.
+		// CoopTestTurretHost=1 uses the host instead, so the original local shot can be compared with a client's shot.
 		for(C = Level.ControllerList; C != None; C = C.nextController)
 		{
 			if(CoopPlayer(C) != None && !IsHost(C) && C.Pawn != None)
 				break;
 		}
+
+		if(ParseOption(TestOptions, "CoopTestTurretHost") != "" && Host.Pawn != None)
+			C = Host;
 
 		if(C != None && TestTurret == None)
 		{
@@ -6125,18 +7820,34 @@ function TickTest()
 			// CoopTestTurretTarget: the host watches from the turret's place to stand, a droid stands where the crosshair is
 			if(ParseOption(TestOptions, "CoopTestTurretTarget") != "")
 			{
-				if(TestStep == 5)
+				if(TestStep == 5 && C != Host)
 				{
-					Host.Pawn.SetLocation(TestTurret.NavPts[0].Location + Normal(TestTurret.NavPts[0].Location - TestTurret.Location) * 250 + vect(0,0,60));
-					Host.ClientSetRotation(rotator(TestTurret.Location - Host.Pawn.Location));
+					// A fixed offset from the standing point put the host inside nearby geometry on YYY_04C. Find a side view with the turret visible.
+					for(i = 0; i < 8; ++i)
+					{
+						R = rot(0,0,0);
+						R.Yaw = TestTurret.Rotation.Yaw + 3000 + 16384 + i * 8192;
+						V = TestTurret.Location + vector(R) * 400 + vect(0,0,100);
+
+						if(FindSpawnLocation(V, Host.Pawn.Rotation, V2))
+						{
+							A2 = Host.Pawn.Trace(HitLoc, HitNorm, TestTurret.GetCameraLocation(), V2, true);
+
+							if((A2 == None || A2 == TestTurret) && Host.Pawn.SetLocation(V2))
+								break;
+						}
+					}
+
+					V = CoopPlayer(C).ServerTurretCamera(TestTurret, C.Pawn) + vector(class'CoopPlayer'.static.TurretView(TestTurret, 3000, -1000)) * 700;
+					Host.ClientSetRotation(rotator((TestTurret.GetCameraLocation() + V) * 0.5 - Host.Pawn.Location));
+					Log("CoopTest: turret: host view at " $ Host.Pawn.Location $ " candidate " $ i $ " hit " $ A2);
 				}
 
 				// Where the client looks after it turned, as it told the server, from where it looks
 				if(TestStep == 8 && !bTestTargetSpawned)
 				{
 					bTestTargetSpawned = true;
-					V = TestTurret.Location + C.Pawn.EyePosition() + vector(C.Rotation) * 700;
-					V.Z += TestTurret.TurretHeight;
+					V = CoopPlayer(C).ServerTurretCamera(TestTurret, C.Pawn) + vector(C.Rotation) * 700;
 					TestTarget = Spawn(class<Pawn>(DynamicLoadObject("CTCharacters.BattleDroid", class'Class')),,, V);
 					Log("CoopTest: turret: target " $ TestTarget $ " at " $ V $ " Team=" $ TestTarget.TeamIndex $ " gunner team=" $ C.Pawn.TeamIndex);
 
@@ -6166,27 +7877,54 @@ function TickTest()
 				foreach DynamicActors(class'Turret', Tur)
 					Log("CoopTest: turretinfo: server " $ TestStep $ " " $ class'CoopPlayer'.static.TurretInfo(Tur));
 
-				CoopPlayer(C).ClientCoopDumpProps(TestStep);
+				if(C != Host)
+					CoopPlayer(C).ClientCoopDumpProps(TestStep);
 			}
 
-			// Fire like the player (console command on the client) and turn as the client would send it
+			// Fire and turn like the local player or like the client's test commands
 			if(TestStep == 6)
-				CoopPlayer(C).ClientCoopTestCommand("HoldFire");
+			{
+				if(C == Host)
+				{
+					C.bFire = 1;
+					CoopPlayer(C).Fire(0);
+				}
+				else
+					CoopPlayer(C).ClientCoopTestCommand("HoldFire");
+			}
 
 			if(TestStep == 7)
-				CoopPlayer(C).ClientCoopTestCommand("TurretAim");
+			{
+				if(C == Host)
+				{
+					TestTurret.ChangeAngle(3000 - TestTurret.Yaw, -1000 - TestTurret.Pitch, 100);
+					C.SetRotation(class'CoopPlayer'.static.TurretView(TestTurret, TestTurret.Yaw, TestTurret.Pitch));
+				}
+				else
+					CoopPlayer(C).ClientCoopTestCommand("TurretAim");
+			}
 
 			if(TestStep >= 4 && TestStep <= 12)
 			{
 				Log("CoopTest: aim: server " $ TestStep $ " Yaw=" $ TestTurret.Yaw $ " Pitch=" $ TestTurret.Pitch $ " view=" $ C.Rotation $ " " $ class'CoopPlayer'.static.TurretBones(TestTurret));
-				CoopPlayer(C).ClientCoopTestCommand("TurretLog");
+
+				if(C != Host)
+					CoopPlayer(C).ClientCoopTestCommand("TurretLog");
 			}
 
 			if(TestStep == 12)
-				CoopPlayer(C).ClientCoopTestCommand("ReleaseFire");
+			{
+				if(C == Host)
+				{
+					C.bFire = 0;
+					CoopPlayer(C).StopFire(0);
+				}
+				else
+					CoopPlayer(C).ClientCoopTestCommand("ReleaseFire");
+			}
 
 			Log("CoopTest: turret: " $ TestStep $ " Gunner=" $ TestTurret.Gunner $ " Yaw=" $ TestTurret.Yaw $ " Pitch=" $ TestTurret.Pitch $ " State=" $ C.GetStateName() $
-			    " Machine=" $ C.Machine $ " Weapon=" $ C.Pawn.Weapon.Class.Name $ " (" $ C.Pawn.Weapon.GetStateName() $ ") Ammo=" $ C.Pawn.Weapon.AmmoType.AmmoAmount $ " Hidden=" $ TestTurret.bHidden $ " PawnLoc=" $ C.Pawn.Location);
+			    " Machine=" $ C.Machine $ " Weapon=" $ C.Pawn.Weapon.Class.Name $ " (" $ C.Pawn.Weapon.GetStateName() $ ") Ammo=" $ C.Pawn.Weapon.AmmoType.AmmoAmount $ " Hidden=" $ TestTurret.bHidden $ " PawnLoc=" $ C.Pawn.Location $ " Hit=" $ CoopPlayer(C).HitLocation $ " TargetDir=" $ TestTurret.TargetDirection);
 
 			i = 0;
 
@@ -6726,10 +8464,7 @@ function TickTest()
 			TriggerEvent('Commando62Delta', Host.Pawn, Host.Pawn);
 			TriggerEvent('Commando07Delta', Host.Pawn, Host.Pawn);
 			TriggerEvent(EndLift.Gate.Tag, Host.Pawn, Host.Pawn);
-			if(ParseOption(TestOptions, "CoopTestOnLift") != "")
-				Host.Pawn.SetLocation(EndLift.Lift.Location + vect(0,0,150));
-			else
-				Host.Pawn.SetLocation(EndLift.Gate.Location + vect(0,0,100));
+			PlaceEndLiftTestPlayers(Host, C);
 
 			Log("CoopTest: endlift: host at " $ Host.Pawn.Location $ " gate " $ EndLift.Gate $ " active " $ EndLift.Gate.bInitiallyActive);
 		}
@@ -6893,7 +8628,10 @@ function TickTest()
 	}
 	else if(TestAction ~= "movers")
 	{
-		// Movers that move (or near CoopTestAt) and all running scripts, every 2 s
+		// Movers that move and all running scripts, every 2 s. SetMoversTestView optionally places both sides at a door.
+		if(TestStep == 0)
+			SetMoversTestView(Host);
+
 		foreach AllActors(class'Mover', Mov)
 		{
 			// CoopTestOpenDoors=1: doors with anti portals open (see CoopPlayer.SyncMoverAntiPortals)
@@ -6981,48 +8719,25 @@ function TickTest()
 			return;
 		}
 	}
+	else if(TestAction ~= "finalturrets")
+	{
+		CheckTestFinalTurrets();
+		return;
+	}
+	else if(TestAction ~= "meshinfo")
+	{
+		CheckTestMeshInfo();
+		return;
+	}
+	else if(TestAction ~= "matinee")
+	{
+		CheckTestMatinee();
+		return;
+	}
 	else if(TestAction ~= "hud")
 	{
-		// The clients' HUD (CoopHUD host icon, SyncObjectiveTracker): step 0 sets the clients' window size (CoopTestClientRes=1280x720),
-		// step 1 points the host's tracker at a navigation point 1000-3000 uu away, step 3 hides it. Screenshots with Tools/Shot.ps1.
-		// The size is set again at step 2 for a client that joined after step 0 (-Delay 1: the tracker is set before it joins).
-		if(TestStep == 0 || TestStep == 2)
-		{
-			for(C = Level.ControllerList; C != None; C = C.nextController)
-			{
-				if(CoopPlayer(C) != None && !IsHost(C) && ParseOption(TestOptions, "CoopTestClientRes") != "")
-					CoopPlayer(C).ClientCoopTestCommand("SETRES " $ TestResText(ParseOption(TestOptions, "CoopTestClientRes")));
-
-				// The names over the commandos as each side has them (CoopExtension.PawnHudName)
-				if(CoopPlayer(C) != None && TestStep == 2)
-					CoopPlayer(C).ClientCoopTestCommand("HudNames");
-			}
-		}
-		else if(TestStep == 1)
-		{
-			for(NavIt = Level.NavigationPointList; NavIt != None; NavIt = NavIt.nextNavigationPoint)
-			{
-				if(VSize(NavIt.Location - Host.Pawn.Location) > 1000 && VSize(NavIt.Location - Host.Pawn.Location) < 3000)
-					break;
-			}
-
-			Log("CoopTest: hud: host tracker -> " $ NavIt);
-
-			if(NavIt != None)
-				Host.Helmet.ShowActorObjectiveTracker(NavIt);
-		}
-		else if(TestStep == 3)
-		{
-			Log("CoopTest: hud: host tracker hidden");
-			Host.Helmet.HideObjectiveTracker();
-		}
-
-		if(TestStep < 4)
-		{
-			TestTime = Level.TimeSeconds + 10;
-			++TestStep;
-			return;
-		}
+		CheckTestHud();
+		return;
 	}
 	else if(TestAction ~= "squadicons" && TestStep == 0)
 	{
@@ -7183,6 +8898,11 @@ function TickTest()
 			return;
 		}
 	}
+	else if(TestAction ~= "targetmark" || TestAction ~= "balancedamage")
+	{
+		if(TestTargetMark(Host))
+			return;
+	}
 	else if(TestAction ~= "npc" && TestStep == 0)
 	{
 		// Spawns a battle droid in front of the client (animations and rotation of AI on clients)
@@ -7238,18 +8958,26 @@ function TickTest()
 			return;
 		}
 	}
+	else if(TestAction ~= "npcdown")
+	{
+		TestNpcDown(Host);
+	}
 	else if(TestAction ~= "hostdown")
 	{
 		// Simulates the whole squad being down: the host is incapacitated and the game tries to make him bleed out
 		if(TestStep == 0)
 		{
+			TestPlaceHostDownObservers(Host);
 			Host.Pawn.TakeDamage(1000, None, Host.Pawn.Location, vect(0,0,0), class'CTDamageBallistic');
+			TestLogDownPose(Host.Pawn, "hostdown: host");
 			TestTime = Level.TimeSeconds + 3;
 			++TestStep;
 			return;
 		}
 		else if(TestStep == 1)
 		{
+			TestLogDownPose(Host.Pawn, "hostdown: host");
+			TestLogClientDownPoses();
 			Log("CoopTest: Host incapacitated=" $ Host.Pawn.bIncapacitated $ ", calling BleedOut");
 			Host.Pawn.BleedOut();
 			Log("CoopTest: After BleedOut: Host health=" $ Host.Pawn.Health $ " incapacitated=" $ Host.Pawn.bIncapacitated);
@@ -7259,7 +8987,8 @@ function TickTest()
 	{
 		// The first client down: step 0 incapacitated with a stale acceleration as if a key was held (TickClientPawns must stop it),
 		// step 1 the distance moved, a squad member put on its revive marker and the bleed-out time passed (IsBeingRevived must hold it),
-		// step 2 still down, the member taken off, step 3 up again as the same member next to the host (BleedOutClient), the commandos counted
+		// Legacy fixture: step 2 removes the reviver and step 3 logs the pawn. Its former timed full-heal/teleport expectation
+		// is superseded by CoopRecovery and the strict rwait/rpause/rdead scenarios.
 		if(TestStep == 0)
 		{
 			for(C = Level.ControllerList; C != None; C = C.nextController)
@@ -7276,9 +9005,13 @@ function TickTest()
 			TestDownPawn.Acceleration = vect(1,0,0) * TestDownPawn.AccelRate;
 			TestDownLoc = TestDownPawn.Location;
 			Log("CoopTest: clientdown: " $ TestDownPawn.Class.Name $ " incapacitated=" $ TestDownPawn.bIncapacitated $ " at " $ TestDownLoc $ " with acceleration " $ TestDownPawn.Acceleration);
+			TestLogDownPose(TestDownPawn, "clientdown: host");
+			TestPlaceClientDownObservers(Host, TestDownPawn);
 		}
 		else if(TestStep == 1)
 		{
+			TestLogDownPose(TestDownPawn, "clientdown: host settled");
+			TestLogClientDownPoses();
 			Log("CoopTest: clientdown: moved " $ VSize(TestDownPawn.Location - TestDownLoc) $ " while down, acceleration " $ TestDownPawn.Acceleration);
 
 			foreach DynamicActors(class'Pawn', TestReviver)
@@ -7418,10 +9151,15 @@ function TickTest()
 			return;
 		}
 	}
+	else if(TestAction ~= "markericon")
+	{
+		CheckTestMarkerIcon();
+		return;
+	}
 	else if(TestAction ~= "bactaicon")
 	{
-		// The bacta dispenser's hologram on a client (the user's screenshots 2026-11-14: the host has it, the client not). Host and first
-		// client hurt and put in front of the nearest dispenser, looking at it; the server's decision for its marker is logged.
+		// The bacta dispenser and the host's targeted item icon use different native paths. Host and every client are hurt and put
+		// in front of the nearest dispenser; the server decision and native item icons are logged.
 		// Screenshots with Shot.ps1 -WaitFor "bactaicon: in front"
 		for(C = Level.ControllerList; C != None; C = C.nextController)
 		{
@@ -7432,11 +9170,7 @@ function TickTest()
 		if(C == None)
 			return;
 
-		foreach DynamicActors(class'ActivateItem', A)
-		{
-			if(A.IsA('BactaDispenser') && (TestPanel == None || VSize(A.Location - Host.Pawn.Location) < VSize(TestPanel.Location - Host.Pawn.Location)))
-				TestPanel = A;
-		}
+		TestPanel = FindBactaTestPanel(Host);
 
 		if(TestPanel == None)
 		{
@@ -7444,48 +9178,66 @@ function TickTest()
 			return;
 		}
 
-		R = TestPanel.Rotation;
-		R.Pitch = 0;
-		V = TestPanel.Location + vector(R) * 220 + vect(0,0,-20);
-		Host.Pawn.SetLocation(V + vect(0,90,0));
-		C.Pawn.SetLocation(V - vect(0,90,0));
-		Host.ClientSetLocation(Host.Pawn.Location, rotator(TestPanel.Location - Host.Pawn.Location));
-		C.ClientSetLocation(C.Pawn.Location, rotator(TestPanel.Location - C.Pawn.Location));
-		C.Pawn.Health = 60;
+		SetBactaTestView(Host, TestPanel);
+		FreezeVisualTestPlayers();
+		if(TestStep == 0)
+			IsolateTestItemIcons(TestPanel);
+		TestBactaPriority(Host);
+
+		for(C2 = Level.ControllerList; C2 != None; C2 = C2.nextController)
+		{
+			if(CoopPlayer(C2) == None || IsHost(C2) || C2.Pawn == None)
+				continue;
+
+			if(TestStep <= 3 || ParseOption(TestOptions, "CoopTestUse") == "")
+				C2.Pawn.Health = 60;
+			C2.bGodMode = true;
+			if(TestStep >= 1 && ParseOption(TestOptions, "CoopTestIsolate") != "")
+				CoopPlayer(C2).ClientCoopTestCommand("IsolateLookedItem");
+			CoopPlayer(C2).ClientCoopTestCommand("MarkerIcons");
+		}
+
+		Log("CoopTest: bactaicon: host at " $ Host.Pawn.Location $ " client at " $ C.Pawn.Location $ " dispenser " $ TestPanel.Location);
 
 		// CoopTestHostHurt: the host hurt as well, for comparing what he sees with the client
 		if(ParseOption(TestOptions, "CoopTestHostHurt") != "")
 			Host.Pawn.Health = 60;
 
 		Host.bGodMode = true;
-		C.bGodMode = true;
 
 		foreach AllActors(class'SquadMarker', M)
 		{
 			if(M.Anchor == TestPanel)
-				Log("CoopTest: bactaicon: host health " $ Host.Pawn.Health $ ", client " $ C.Pawn.Health $ ", marker " $ M.Class.Name $ " state " $ M.GetStateName() $ " available " $ MarkerIsAvailable(M) $ " usable " $ TestPanel.bIsUsable $ " host usability " $ int(M.GetMarkerUsability(Host.Pawn)) $ " client usability " $ int(M.GetMarkerUsability(C.Pawn)) $ " hidden " $ M.bHidden);
+			{
+				Log("CoopTest: bactaicon: host health " $ Host.Pawn.Health $ ", client " $ C.Pawn.Health $ ", marker " $ M.Class.Name $ " state " $ M.GetStateName() $ " available " $ MarkerIsAvailable(M) $ " usable " $ TestPanel.bIsUsable $ " host usability " $ int(M.GetMarkerUsability(Host.Pawn)) $ " client usability " $ int(M.GetMarkerUsability(C.Pawn)) $ " hidden " $ M.bHidden $ " loc " $ M.Location $ " view " $ Host.Rotation $ " hostTarget " $ Host.Target $ " hostMarker " $ Host.TargetMarker $ " hostType " $ Host.TargetType);
+				Log("CoopTest: bactaicon: host native setup " $ M.bSetupPhase $ " valid " $ M.bValidSetup $ " always " $ M.AlwaysVisible $ " alpha " $ M.CurrentAlpha $ " morph " $ M.CurrentMorph $ " radius " $ M.TargetingRadius $ " distance " $ M.TargetingDistance);
+			}
 		}
 
 		Log("CoopTest: bactaicon: in front of " $ TestPanel $ " step " $ TestStep);
 
-		if(TestStep == 1 && ParseOption(TestOptions, "CoopTestForceIcons") != "")
-			CoopPlayer(C).ClientCoopTestCommand("ForceIcons");
-
 		if(TestStep == 2)
 		{
-			CoopPlayer(C).ClientCoopTestCommand("MarkerIcons");
-
 			foreach AllActors(class'SquadMarker', M)
 			{
 				if(M.Anchor == TestPanel)
 				{
-					for(i = 0; i < 3; ++i)
-						Log("CoopTest: bactaicon: server icon " $ i $ " " $ M.Participants[i].IconActor $ " hidden " $ M.Participants[i].IconActor.bHidden $ " relevant " $ M.Participants[i].IconActor.bAlwaysRelevant $ " alpha " $ M.Participants[i].IconActor.CurrentAlpha $ " mesh " $ M.Participants[i].IconMesh);
+					for(i = 0; i < M.MaxMembers && i < ArrayCount(M.Participants); ++i)
+					{
+						if(M.Participants[i].IconActor != None)
+							Log("CoopTest: bactaicon: server icon " $ i $ " " $ M.Participants[i].IconActor $ " hidden " $ M.Participants[i].IconActor.bHidden $ " relevant " $ M.Participants[i].IconActor.bAlwaysRelevant $ " alpha " $ M.Participants[i].IconActor.CurrentAlpha $ " mesh " $ M.Participants[i].IconMesh);
+					}
 				}
 			}
 		}
 
-		if(TestStep < 3)
+		if(TestStep == 3 && ParseOption(TestOptions, "CoopTestUse") != "")
+			CoopPlayer(C).ClientCoopTestCommand("UseLooked");
+
+		if(TestStep == 5 && ParseOption(TestOptions, "CoopTestUse") != "")
+			CoopPlayer(C).ClientCoopTestCommand("StopPanel");
+
+		if((ParseOption(TestOptions, "CoopTestUse") == "" && TestStep < 3) || (ParseOption(TestOptions, "CoopTestUse") != "" && TestStep < 6))
 		{
 			TestTime = Level.TimeSeconds + 5;
 			++TestStep;
@@ -9263,6 +11015,61 @@ function ListenForEvent(name EventName)
 	L.Tag = EventName;
 }
 
+/*
+ * Diagnostics: every change of a pawn factory (state, pawns alive, pawns left) and of a dispatcher (its state), once a second. GEO_04D: in
+ * a tester's game the spider droid never came out and the logs couldn't tell whether it was spawned. A factory is turned on by its
+ * first trigger and off by the next one (CTGame.Factory, state Online), so an event that comes twice can leave a level without its enemy.
+ */
+function LogSpawners()
+{
+	local PawnFactory F;
+	local Dispatcher D;
+	local string S;
+	local int i, j, Alive;
+
+	if(!bSpawnersListed)
+	{
+		bSpawnersListed = true;
+
+		foreach AllActors(class'PawnFactory', F)
+			WatchedSpawners[WatchedSpawners.Length] = F;
+
+		foreach AllActors(class'Dispatcher', D)
+			WatchedSpawners[WatchedSpawners.Length] = D;
+
+		SpawnerStates.Length = WatchedSpawners.Length;
+	}
+
+	for(i = 0; i < WatchedSpawners.Length; i = i + 1)
+	{
+		if(WatchedSpawners[i] == None)
+			continue;
+
+		F = PawnFactory(WatchedSpawners[i]);
+
+		if(F != None)
+		{
+			Alive = 0;
+
+			for(j = 0; j < F.SpawnedActors.Length; j = j + 1)
+			{
+				if(Pawn(F.SpawnedActors[j]) != None && Pawn(F.SpawnedActors[j]).Health > 0)
+					++Alive;
+			}
+
+			S = F.GetStateName() $ ", alive " $ Alive $ ", left " $ F.RemainingItems;
+		}
+		else
+			S = string(WatchedSpawners[i].GetStateName());
+
+		// The first look only remembers: factories start Offline
+		if(SpawnerStates[i] != "" && S != SpawnerStates[i])
+			Log("CoopGame: spawner " $ WatchedSpawners[i].Tag $ " (" $ WatchedSpawners[i].Name $ "): " $ SpawnerStates[i] $ " -> " $ S);
+
+		SpawnerStates[i] = S;
+	}
+}
+
 function EventHeard(name EventName)
 {
 	local int i;
@@ -9734,7 +11541,7 @@ function RunSkippedActions(Pawn P)
  * A script dropped while it waits for an event: the events it would trigger once that event comes are triggered when the event is
  * heard (RAS_01B: Sev, held by the slaver, waits for LookAtMe and then triggers HandOff and convpart2, which the door and the rest of
  * the level wait for; the client took Sev over and the level stopped). A member that would man a turret counts too: the turret's
- * ControlEvent is what the level waits for (YYY_06D: the doors past the three turrets), the turret itself stays empty.
+ * ControlEvent is what the level waits for. YYY_06D is excluded: CoopFinalTurrets returns the member to its original AI script, so the real attach fires it.
  */
 function DeferSkippedTriggers(Pawn P, ScriptedController SC, int WaitIndex)
 {
@@ -9763,7 +11570,7 @@ function DeferSkippedTriggers(Pawn P, ScriptedController SC, int WaitIndex)
 			LastPoint = ACTION_MoveToPoint(Action).DestinationTag;
 		else if(ACTION_TriggerEvent(Action) != None)
 			FireEvent = ACTION_TriggerEvent(Action).Event;
-		else if(ACTION_AttachToTurret(Action) != None && ACTION_AttachToTurret(Action).Attach)
+		else if(ACTION_AttachToTurret(Action) != None && ACTION_AttachToTurret(Action).Attach && !IsMap("YYY_06D"))
 			FireEvent = TurretControlEvent(ACTION_AttachToTurret(Action).DestinationTag, LastPoint);
 
 		if(FireEvent == '')
@@ -10177,7 +11984,7 @@ function StartWatching(CoopPlayer CP, Pawn P, bool bMoveCamera)
 	if(bMoveCamera && CP.Pawn != None)
 		CP.ClientCoopTakeoverCamera(CP.Pawn.Location + CP.Pawn.EyePosition(), CP.Rotation);
 
-	// Over the shoulder of the squad member (see CoopPlayer.CalcWatchView). Behind view: no first person weapon and hands are drawn
+	// Over the shoulder except EPILOGUE's first-person briefing (see CoopPlayer.CalcWatchView). Behind view: no first person weapon and hands are drawn
 	// (a door breach showed only the hands); the takeover switches back to first person
 	// Replicated to the client also when it is far away (GEO_01C: up on the balcony while the level waits for the clients, the client
 	// only got the member at the bottom of the rope)
@@ -10185,8 +11992,18 @@ function StartWatching(CoopPlayer CP, Pawn P, bool bMoveCamera)
 	CP.WatchedMember = P;
 	CP.SetViewTarget(P);
 	CP.ClientSetViewTarget(P);
-	CP.bBehindView = true;
-	CP.ClientSetBehindView(true);
+
+	if(IsMap("EPILOGUE"))
+	{
+		CP.bBehindView = false;
+		CP.ClientSetBehindView(false);
+	}
+	else
+	{
+		CP.bBehindView = true;
+		CP.ClientSetBehindView(true);
+	}
+
 	CP.GotoState('CoopWatching');
 	CP.ClientGotoState('CoopWatching', '');
 
@@ -10242,6 +12059,9 @@ function CheckSquadTakeover()
 
 	foreach DynamicActors(class'Pawn', P)
 	{
+		if(FinalTurrets != None && FinalTurrets.BlockTakeover(P))
+			continue;
+
 		// A member that joins the squad in the middle of an animation of its script (GEO_05B: Sev with the droidekas, a script of
 		// the level adds him): the camera of its client flies to it and watches the rest, the takeover comes when it's over
 		if(P != Host.Pawn && P.IsA('CloneCommando') && P.Squad != None && P.Squad == Host.Pawn.Squad && P.Health > 0 && !P.bIncapacitated &&
@@ -10331,36 +12151,13 @@ static function string MarkerSpecialist(Actor Marker)
 }
 
 /*
- * What a player playing a Delta squad member may do himself, by its specialty (same split as MarkerSpecialist). Scorch could hack
- * consoles, Fixer could blow doors (session 2026-10-31). The host (the squad leader) and players without a squad member may do
- * everything, the AI is not limited. Bacta dispensers and the plunger of a placed charge are for everybody.
+ * Player-use rules live in CoopBalance: Sev and Fixer use terminals, Fixer and Scorch use door panels, and only Scorch places marked
+ * demolition objectives. Unmarked small charges and door breaches stay available. The host, AI and players without a Delta member
+ * are not restricted. Bacta dispensers and the plunger of a placed charge are for everybody.
  */
 static function bool MemberCanUse(Pawn P, ActivateItem Item)
 {
-	local string MemberClass;
-
-	if(P == None || Item == None || PlayerController(P.Controller) == None)
-		return true;
-
-	MemberClass = string(P.Class);
-
-	if(InStr(MemberClass, "Delta") == -1)
-		return true;
-
-	switch(Item.ActivateItemType)
-	{
-	case AIT_Demolition:
-	case AIT_BreachDoor:
-	case AIT_ProximityMine:
-	case AIT_SetTrap:
-		return MemberClass ~= "CTCharacters.Commando62Delta";
-	case AIT_HackTerminal:
-	case AIT_HackDoor:
-	case AIT_DisarmTrap:
-		return MemberClass ~= "CTCharacters.Commando40Delta";
-	}
-
-	return true;
+	return class'CoopBalance'.static.MemberCanUse(P, Item);
 }
 
 /*
@@ -10624,6 +12421,7 @@ function TakeOver(CoopPlayer CP, Pawn P, bool bMoveCamera)
 	}
 
 	GiveHostWeapons(P);
+	class'CoopBalance'.static.ApplyLoadout(P, true);
 
 	if(P.Inventory != None)
 		P.Inventory.OwnerEvent('LoadOut');
@@ -10832,6 +12630,9 @@ function WaitForClients(PlayerController Host)
 	// Test: CoopTestWait=<clients> waits for clients that never come (see CheckClientWaitTime)
 	if(ParseOption(TestOptions, "CoopTestWait") != "")
 		class'CoopConfig'.default.TravelClients = int(ParseOption(TestOptions, "CoopTestWait"));
+
+	if(IsMap("EPILOGUE") && class'CoopConfig'.default.TravelClients <= 0 && CountClients() > 0)
+		class'CoopConfig'.default.TravelClients = 3;
 
 	if(class'CoopConfig'.default.TravelClients <= CountClients() || MaxClientWait <= 0)
 	{

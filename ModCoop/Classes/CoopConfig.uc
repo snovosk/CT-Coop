@@ -7,7 +7,9 @@ class CoopConfig extends Object config(ModCoop);
  */
 
 // Mod version. Every player must have the same build (the package GUIDs must match), so increase this with every release.
-const MOD_VERSION = "0.8";
+const MOD_VERSION = "0.89";
+const LEGACY_NET_CLIENT_RATE = 40000;
+const MOTION_NET_CLIENT_RATE = 500000;
 
 var string               RecentAddresses[5]; // Most recent first, loaded from RecentAddressList (see LoadLists)
 // Lists are saved as one string in their own section (CoopNative.WriteSavedString): the config writer of RC comments out values
@@ -31,6 +33,7 @@ var config float ClientTimeout;  // Seconds without data from the host until the
 var config float ServerTimeout;  // Same on the host for clients
 var float TravelConnectTimeout;  // A client changing level waits this long for the host to finish loading
 var bool bTestSaveLoaded;        // Test engineload: the load is done, the loaded game must not save and load again
+var string RecoveryTestActive;  // Process-only marker: a recovery fixture must not repeat after its test restart
 var int TestLoads;               // Test checkpointreturn: loads of the save so far (CoopTestReload)
 var string LoadingSaveName;      // The save CoopGame loads (checkpoint or slot), for CoopNative.RemapSavedLevel
 var string LoadingSaveMap;       // Its map: the clients load this one (CoopGame.ProcessServerTravel)
@@ -43,9 +46,11 @@ var float TravelSwitchDelay;     // Seconds between the travel order to the clie
 // The multiplayer defaults (10000 bytes/s per client at 20 updates per second, clients on the internet even only 5000) are far too
 // little for the dozens of AI of a campaign map: NPCs moved jerkily on clients because their positions were updated rarely
 var config int NetClientRate;  // Bytes per second per client
+var config bool bFastCombatUpdates;
 var config int NetTickRate;    // Server updates per second
 
 var config bool bDebugLog; // Log positions of players on server and clients to compare synchronization
+
 var config bool bSoundLog; // Sound journal <log>-Sounds.log on each side (CoopNative.SetSoundLog), on while Raxus and Kashyyyk are tested
 
 static function AddRecentAddress(string Address)
@@ -195,6 +200,15 @@ static function string NormalizeAddress(string Address)
 	return Address;
 }
 
+static function ApplyMotionDefaults()
+{
+	if(default.NetClientRate == LEGACY_NET_CLIENT_RATE)
+	{
+		Log("CoopConnectionRate: migrating the old default 40000 to 500000 bytes/sec");
+		default.NetClientRate = MOTION_NET_CLIENT_RATE;
+	}
+}
+
 static function string Version()
 {
 	return MOD_VERSION;
@@ -259,10 +273,12 @@ defaultproperties
 	ReconnectInterval=5.0
 	ClientTimeout=15.0
 	ServerTimeout=30.0
+
 	bSoundLog=True
 	TravelConnectTimeout=60.0
 	TravelSwitchDelay=1.5
-	NetClientRate=40000
+	NetClientRate=500000
+	bFastCombatUpdates=True
 	NetTickRate=35
 	CoopLevels(0)="GEO_01A"
 	CoopLevels(1)="GEO_01B"

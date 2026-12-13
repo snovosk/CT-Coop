@@ -1750,6 +1750,57 @@ static void InstallLoadMapOverride()
 	debugf(NAME_Warning, "ModCoop: UGameEngine::LoadMap slot not found");
 }
 
+void UCoopNative::execSpawnPriorityTargetEffect(FFrame& Stack, void* Result)
+{
+	P_GET_OBJECT(APawn, Target);
+	P_GET_OBJECT(UClass, EffectClass);
+	P_FINISH;
+	*static_cast<AActor**>(Result) = NULL;
+	if(!Target || Target->bDeleteMe || Target->Health <= 0 || !Target->Level || Target->Level->NetMode != NM_Client ||
+		!Target->XLevel || !EffectClass || !EffectClass->IsChildOf(AActor::StaticClass()))
+		return;
+
+	*static_cast<AActor**>(Result) = Target->XLevel->SpawnActor(EffectClass, NAME_None, Target->Location, Target->Rotation,
+		NULL, 0, 0, Target, NULL);
+}
+
+void UCoopNative::execCancelReviveOrders(FFrame& Stack, void* Result)
+{
+	P_GET_OBJECT(ASquad, Squad);
+	P_GET_OBJECT(APawn, Target);
+	P_FINISH;
+	*static_cast<INT*>(Result) = 0;
+	if(!Squad || Squad->bDeleteMe || !Squad->Level || Squad->Level->NetMode == NM_Client)
+		return;
+	HMODULE CTGame = GetModuleHandleA("CTGame.dll");
+	UClass* HealClass = FindObject<UClass>(ANY_PACKAGE, "GOAL_HealOther");
+	if(!CTGame || !HealClass)
+		return;
+	typedef INT (__thiscall* FFindTarget)(const void*, const UClass*, const AActor*, INT);
+	typedef INT (__thiscall* FFindAny)(const void*, const UClass*, INT);
+	typedef void (__thiscall* FRemove)(void*, INT, bool);
+	FFindTarget FindTarget = reinterpret_cast<FFindTarget>(GetProcAddress(CTGame, "?FindAssignmentIndex@ACTSquadNative@@IBEHPBVUClass@@PBVAActor@@H@Z"));
+	FFindAny FindAny = reinterpret_cast<FFindAny>(GetProcAddress(CTGame, "?FindAssignmentIndex@ACTSquadNative@@IBEHPBVUClass@@H@Z"));
+	FRemove Remove = reinterpret_cast<FRemove>(GetProcAddress(CTGame, "?RemoveAssignment@ACTSquadNative@@IAEXH_N@Z"));
+	if(!FindTarget || !FindAny || !Remove)
+		return;
+	INT Count = 0;
+	while(Count < 16)
+	{
+		INT Index = Target ? FindTarget(Squad, HealClass, Target, 0) : FindAny(Squad, HealClass, 0);
+		if(Index < 0)
+			break;
+		Remove(Squad, Index, true);
+		++Count;
+	}
+	*static_cast<INT*>(Result) = Count;
+}
+
+#include "CoopProxyReceive.inl"
+#include "CoopPresentation.inl"
+#include "CoopCombatPresentation.inl"
+#include "CoopCombatCodec.inl"
+
 void UCoopNative::execInstallClientFixes(FFrame& Stack, void* Result)
 {
 	P_FINISH;
@@ -1757,6 +1808,9 @@ void UCoopNative::execInstallClientFixes(FFrame& Stack, void* Result)
 	InstallCrashLog();
 	InstallSelectTargetTypeGuard();
 	InstallLoadMapOverride();
+	InstallProxyReceiveDefaults();
+	InstallPresentationDraw();
+	InstallCombatNetTick();
 
 	static UBOOL Installed = 0;
 

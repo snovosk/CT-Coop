@@ -13,6 +13,7 @@ param(
 	[int]$Delay = 10,
 	[string]$Options = "",       # More URL options of the host, e.g. "?CoopTestCause=ActivateShield"
 	[string[]]$Members = @(),    # Bind clients to members in order, e.g. Commando62Delta, Commando40Delta
+	[switch]$Grid,              # Place host and clients in the same 2x2 layout as CoopTest.bat
 	[int]$Seconds = 90
 )
 
@@ -43,6 +44,7 @@ function Test-LogHas($Name, $Pattern)
 
 if(@(Get-Process CT -ErrorAction SilentlyContinue).Count -gt 0) { throw "A game window is already open, close it first." }
 
+$Members = @($Members | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne "" })
 $Assign = ""
 for($i = 0; $i -lt $Members.Count; ++$i) { $Assign += "127.0.0.1/Client$($i + 1)=CTCharacters.$($Members[$i])|" }
 
@@ -54,6 +56,36 @@ $Url += $Options
 
 $Common = "-windowed -forcelogflush -CoopNoSetup"
 $Procs  = @()
+
+if($Grid)
+{
+	Add-Type -AssemblyName System.Windows.Forms
+	Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class CoopRunTestWin { [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f); }
+"@
+
+	$Area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+	$CellW = [int]($Area.Width / 2)
+	$CellH = [int]($Area.Height / 2)
+	$BorderW = 16
+	$BorderH = 39
+	$InnerH = $CellH - $BorderH
+	$InnerW = [int]($InnerH * 4 / 3)
+	if($InnerW -gt $CellW - $BorderW) { $InnerW = $CellW - $BorderW; $InnerH = [int]($InnerW * 3 / 4) }
+	$WinW = $InnerW + $BorderW
+	$WinH = $InnerH + $BorderH
+}
+
+function Place-TestWindow($Proc, $Index)
+{
+	if(!$Grid) { return }
+	$Proc.Refresh()
+	if($Proc.HasExited -or $Proc.MainWindowHandle -eq [IntPtr]::Zero) { return }
+	$X = $Area.X + ($Index % 2) * $CellW + [int](($CellW - $WinW) / 2)
+	$Y = $Area.Y + [Math]::Floor($Index / 2) * $CellH
+	[CoopRunTestWin]::SetWindowPos($Proc.MainWindowHandle, [IntPtr]::Zero, $X, $Y, $WinW, $WinH, 0x0040) | Out-Null
+}
 
 # The logs of the last run may be the user's, keep them
 $OldLogs = @(Get-ChildItem -LiteralPath $System -File | Where-Object { $_.Name -match '^(CT|SWRepublicCommando|Coop(Host|Client\d*))\.log$' })
@@ -74,7 +106,11 @@ try
 	Write-Host "Host: $Url"
 
 	$Start = Get-Date
-	while(!(Test-LogHas "CoopHost.log" "Exiting LoadMap") -and ((Get-Date) - $Start).TotalSeconds -lt 90) { Start-Sleep -Milliseconds 500 }
+	while(!(Test-LogHas "CoopHost.log" "Exiting LoadMap") -and ((Get-Date) - $Start).TotalSeconds -lt 90)
+	{
+		Place-TestWindow $Procs[0] 0
+		Start-Sleep -Milliseconds 500
+	}
 	Start-Sleep 2
 
 	for($i = 1; $i -le $Clients; ++$i)
@@ -86,7 +122,11 @@ try
 	}
 
 	$Start = Get-Date
-	while(((Get-Date) - $Start).TotalSeconds -lt $Seconds -and @($Procs | Where-Object { !$_.HasExited }).Count -eq $Procs.Count) { Start-Sleep 1 }
+	while(((Get-Date) - $Start).TotalSeconds -lt $Seconds -and @($Procs | Where-Object { !$_.HasExited }).Count -eq $Procs.Count)
+	{
+		for($k = 0; $k -lt $Procs.Count; ++$k) { Place-TestWindow $Procs[$k] $k }
+		Start-Sleep 1
+	}
 }
 finally
 {
@@ -98,7 +138,10 @@ finally
 
 $bFailed = $false
 
-foreach($Name in @("CoopHost.log") + @(1..$Clients | Where-Object { $_ -gt 0 } | ForEach-Object { "CoopClient$_.log" }))
+$LogNames = @("CoopHost.log")
+for($i = 1; $i -le $Clients; ++$i) { $LogNames += "CoopClient$i.log" }
+
+foreach($Name in $LogNames)
 {
 	$File    = Join-Path $System $Name
 	$Crashes = @(Select-String -LiteralPath $File -Pattern 'General protection|Assertion failed|Caught a crash|appError called' -ErrorAction SilentlyContinue)

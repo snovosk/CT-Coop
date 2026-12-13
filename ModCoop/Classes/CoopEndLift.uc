@@ -6,6 +6,7 @@ class CoopEndLift extends Object;
  *   host steps in and the next level loads at the top: clients and squad members were left behind (GEO_05B, checklist 2026-11-01).
  *   The trigger is held back until the host and all squad members that can walk stand on the lift; squad members the AI plays are put
  *   on it if they aren't there soon after the host. Clients aren't waited for: the lift ends in the level change, which takes everybody.
+ *   While the lift is actually held and players are missing, every player gets a critical HUD message with the aboard/total count.
  *   The lifts inside a level (GEO_05A, GEO_05B) start with the first player: a client who came first left the host behind with no way up (GEO_05A,
  *   session 2026-11-02). IsSharedLift names them, CoopGame.CheckLiftRides brings the other players to whoever rides. Their triggers cover only a part
  *   of the car (GEO_05A Lift01: the far wall), a client stood on the car and nothing happened (session 2026-11-02): standing on the car starts them too.
@@ -43,6 +44,7 @@ var array<SharedLift> SharedLifts;
 // See ShouldHoldStartLift
 var float StartLiftHoldStart, StartLiftReadyTime;
 var bool bStartLiftReleased;
+var Mover StartLiftMover;
 
 function Setup(CoopGame G, string MapName)
 {
@@ -106,6 +108,8 @@ function AddSharedLift(name LiftTag, name GateEvent)
 		i = SharedLifts.Length;
 		SharedLifts.Length = i + 1;
 		SharedLifts[i].Lift = M;
+		// A player entering the car must not return it before the ride is detected.
+		M.MoverEncroachType = ME_IgnoreWhenEncroach;
 
 		foreach Game.AllActors(class'Trigger', T)
 		{
@@ -130,7 +134,7 @@ function bool IsSharedLift(Mover M)
 	return false;
 }
 
-// Once per lift: a car that has moved is left alone, standing on it at the top must not send it back
+// A car can be started again at an intermediate stop; only its final keyframe is done
 function CheckSharedLifts()
 {
 	local Controller C;
@@ -142,7 +146,7 @@ function CheckSharedLifts()
 		if(SharedLifts[i].bDone)
 			continue;
 
-		if(SharedLifts[i].Lift.bInterpolating || SharedLifts[i].Lift.KeyNum != 0)
+		if(!SharedLifts[i].Lift.bInterpolating && SharedLifts[i].Lift.NumKeys > 0 && SharedLifts[i].Lift.KeyNum >= SharedLifts[i].Lift.NumKeys - 1)
 		{
 			SharedLifts[i].bDone = true;
 			continue;
@@ -177,33 +181,32 @@ function CheckSharedLifts()
 /*
  * A level that starts on a moving lift (RAS_03B: the elevator script moves the car as the level starts, PlayerStart is attached to it). A client got
  * its squad member while the car was already going down and fell off it, from its side it flew up (session 2026-11-10). The level script's
- * ACTION_MoverToKeyframe waits here until every client has its pawn, then START_LIFT_DELAY more. CoopExtension makes the script wait.
+ * ACTION_MoverToKeyframe waits here until the whole party has fresh pawns and stands in CoopLiftRide on this mover, then
+ * START_LIFT_DELAY more. StartLiftMover lets CheckLiftRides prepare everybody even while the game timer is paused.
  */
 function bool ShouldHoldStartLift(ACTION_MoverToKeyframe Action)
 {
 	local Mover M;
-	local NavigationPoint N;
 	local Controller C;
 	local bool bStartLift, bReady;
+	local int ExpectedClients;
 
 	if(bStartLiftReleased || Action.MoverTag == '' || Action.MoverTag == 'None')
 		return false;
 
-	foreach Game.AllActors(class'Mover', M, Action.MoverTag)
+	foreach Game.AllActors(class'Mover', M)
 	{
-		if(M.KeyNum != 0 || M.bInterpolating)
+		if(!(string(M.Tag) ~= string(Action.MoverTag)) || M.KeyNum != 0 || M.bInterpolating)
 			continue;
 
-		foreach Game.AllActors(class'NavigationPoint', N)
-		{
-			if(PlayerStart(N) != None && N.Base == M)
-				bStartLift = true;
-		}
+		bStartLift = true;
+		StartLiftMover = M;
 	}
 
 	if(!bStartLift)
 		return false;
 
+	Game.CheckLiftRides();
 	if(StartLiftHoldStart == 0)
 	{
 		StartLiftHoldStart = Game.Level.TimeSeconds;
@@ -211,10 +214,15 @@ function bool ShouldHoldStartLift(ACTION_MoverToKeyframe Action)
 	}
 
 	bReady = !Game.bWaitingForClients;
+	ExpectedClients = Game.MaxCoopPlayers - 1;
+	if(class'CoopConfig'.default.TravelClients > ExpectedClients)
+		ExpectedClients = class'CoopConfig'.default.TravelClients;
+	if(Game.CountClients() < ExpectedClients)
+		bReady = false;
 
 	for(C = Game.Level.ControllerList; C != None && bReady; C = C.nextController)
 	{
-		if(CoopPlayer(C) != None && !Game.IsHost(C) && (C.Pawn == None || C.Pawn.Health <= 0 || C.Pawn.Physics == PHYS_Falling))
+		if(CoopPlayer(C) != None && !Game.IsHost(C) && (C.Pawn == None || C.Pawn.Health <= 0 || C.Pawn.Physics == PHYS_Falling || C.Pawn.Base != StartLiftMover || !C.IsInState('CoopLiftRide') || CoopPlayer(C).TakeoverTime <= 0))
 			bReady = false;
 	}
 
@@ -231,6 +239,13 @@ function bool ShouldHoldStartLift(ACTION_MoverToKeyframe Action)
 	}
 
 	return true;
+}
+
+function Mover GetStartLift()
+{
+	if(bStartLiftReleased)
+		return None;
+	return StartLiftMover;
 }
 
 function float StartLiftPoll()
@@ -267,6 +282,19 @@ function PutBotsOnLift(Pawn HostPawn, Pawn Aboard)
 			P.SetLocation(Spot);
 		}
 	}
+}
+
+function ShowPlayersWait(int Players, int Missing)
+{
+	local string Text;
+
+	if(Missing <= 0 || Game.Level.TimeSeconds < NextHint)
+		return;
+
+	NextHint = Game.Level.TimeSeconds + HINT_INTERVAL;
+	Text = "SQUAD IS WAITING FOR PLAYERS (" $ (Players - Missing) $ "/" $ Players $ ")";
+	Game.BroadcastCritical(Text, HINT_INTERVAL);
+	Log("CoopGame: end lift: squad wait: " $ Text);
 }
 
 function Check()
@@ -308,6 +336,9 @@ function Check()
 			++Missing;
 	}
 
+	if(Aboard != None && (Host == None || !IsOnLift(Host.Pawn)))
+		ShowPlayersWait(Players, Missing);
+
 	// The lift carries its riders into the level change (GEO_04D Teleporter2, GEO_05B Teleporter1) and every player goes to the next
 	// level wherever they stand: only the host is waited for. Waiting for every player in the small car locked the game: the host in the
 	// doorway, a client couldn't get in (GEO_04D, the tester's game on 0.73, 2026-11-13)
@@ -334,7 +365,10 @@ function Check()
 			PlayersAboardTime = Game.Level.TimeSeconds;
 
 		if(Game.Level.TimeSeconds - PlayersAboardTime < MEMBER_WAIT)
+		{
+			ShowPlayersWait(Players, Missing);
 			return;
+		}
 
 		PutBotsOnLift(Host.Pawn, Host.Pawn);
 	}

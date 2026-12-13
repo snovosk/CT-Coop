@@ -16,6 +16,8 @@ var FunctionOverride PlayJumpOverride;
 var FunctionOverride PlayFallingOverride;
 var FunctionOverride GunshipPostBeginPlayOverride;
 var FunctionOverride HasRequiredInventoryOverride;
+var FunctionOverride DefaultDurationOverride;
+var FunctionOverride DC15UseChargeOverride;
 var FunctionOverride ObjectiveTrackerOverride;  // HUD changes of level scripts for the clients (see CoopGame.ForwardObjectiveTracker)
 var FunctionOverride BlinkSquadOverride;
 var FunctionOverride BlinkSquadCommandPromptOverride;
@@ -43,6 +45,7 @@ var FunctionOverride CounterTriggerOverride;     // Diagnostics: counters of lev
 var FunctionOverride AttachmentEffectsOverride;  // Animations of other players' commandos (see AttachmentThirdPersonEffects)
 var FunctionOverride AttachmentBeginOverride;    // Same, when the attachment is spawned (see AttachmentPostNetBeginPlay)
 var array<CoopTurretFire> TurretFires;           // Shots of clients on turrets (see CoopTurretFire)
+var array<CoopTurretTarget> TurretTargets;       // Same for turrets that fire at the crosshair by themselves (see CoopTurretTarget)
 var FunctionOverride WeaponSetOverride;          // Quiet new inventory on clients (see WeaponClientWeaponSet)
 var array<CoopActionForward> ActionForwards;     // Script actions that only reach the server's player (see CoopActionForward)
 var FunctionOverride StopFactoryOverride;        // Scripts that give up on a door the clients hold (see CoopDoorHold)
@@ -53,13 +56,17 @@ var FunctionOverride PawnPlayFiringOverride;     // See PawnPawnPlayFiring
 var FunctionOverride MoverToKeyframeOverride;    // A level that starts on a moving lift waits for the clients (see CoopEndLift.ShouldHoldStartLift)
 var FunctionOverride HudDescriptionOverride;     // The player's name over the host and over a commando without a squad member (see PawnHudName)
 var FunctionOverride HudNicknameOverride;
+var FunctionOverride ProxyNetworkOverride;       // Timestamped proxy motion after native network receive
 
 function Init(SWRCFix Fix)
 {
 	Log("ModCoop version " $ class'CoopConfig'.static.Version());
 	class'CoopNative'.static.LogSystemInfo();
 	class'CoopNative'.static.InstallClientFixes();
+	ProxyNetworkOverride = new class'FunctionOverride';
+	ProxyNetworkOverride.Init(class'Actor', 'PostNetworkReceive', self, 'ProxyPostNetworkReceive');
 	class'CoopNative'.static.LoadSavedConfig(class'CoopConfig', "ModCoop.ini");
+	class'CoopConfig'.static.ApplyMotionDefaults();
 	class'CoopConfig'.static.LoadLists();
 	class'CoopNative'.static.LoadSavedConfig(class'CoopGame', "ModCoop.ini");
 	class'CoopNative'.static.SetSoundLog(class'CoopConfig'.default.bSoundLog);
@@ -85,6 +92,12 @@ function Init(SWRCFix Fix)
 
 	HasRequiredInventoryOverride = new class'FunctionOverride';
 	HasRequiredInventoryOverride.Init(class'ActivateItem', 'HasRequiredInventory', self, 'ActivateItemHasRequiredInventory');
+
+	DefaultDurationOverride = new class'FunctionOverride';
+	DefaultDurationOverride.Init(class'ActivateItem', 'DefaultDuration', self, 'ActivateItemDefaultDuration');
+
+	DC15UseChargeOverride = new class'FunctionOverride';
+	DC15UseChargeOverride.Init(class'DC15Ammo', 'UseCharge', self, 'DC15AmmoUseCharge');
 
 	ObjectiveTrackerOverride = new class'FunctionOverride';
 	ObjectiveTrackerOverride.Init(class'ACTION_ShowActorObjectiveTracker', 'InitActionFor', self, 'ObjectiveTrackerInitActionFor');
@@ -143,6 +156,10 @@ function Init(SWRCFix Fix)
 	AddTurretFire(class<Weapon>(DynamicLoadObject("CTInventory.GunshipTurret", class'Class')));
 	AddTurretFire(class<Weapon>(DynamicLoadObject("CTInventory.MissileTurret", class'Class')));
 	AddTurretFire(class<Weapon>(DynamicLoadObject("CTInventory.ATTEWalkerTurret", class'Class')));
+	AddTurretFire(class<Weapon>(DynamicLoadObject("CTInventory.GeoTurret", class'Class')));
+	AddTurretFire(class<Weapon>(DynamicLoadObject("CTInventory.HeavyTurret", class'Class')));
+	AddTurretTarget("CTInventory.WookieeTurret");
+	AddTurretTarget("CTInventory.HeavyTurret");
 	WeaponSetOverride = new class'FunctionOverride';
 	WeaponSetOverride.Init(class'Weapon', 'ClientWeaponSet', self, 'WeaponClientWeaponSet');
 	StopFactoryOverride = new class'FunctionOverride';
@@ -176,6 +193,7 @@ function Init(SWRCFix Fix)
 	AddActionForward(class'ACTION_ShowMarker');
 	AddActionForward(class'ACTION_ShowTitleCardScreen');
 	AddActionForward(class'ACTION_ShowMenuScreen');
+	AddActionForward(class'ACTION_AttachToGunship');
 }
 
 function AddTurretFire(class<Weapon> WeaponClass)
@@ -185,6 +203,22 @@ function AddTurretFire(class<Weapon> WeaponClass)
 	Fire = new class'CoopTurretFire';
 	Fire.Init(WeaponClass);
 	TurretFires[TurretFires.Length] = Fire;
+}
+
+function AddTurretTarget(string ClassName)
+{
+	local CoopTurretTarget Target;
+	local class<Weapon> WeaponClass;
+
+	WeaponClass = class<Weapon>(DynamicLoadObject(ClassName, class'Class', true));
+
+	if(WeaponClass == None)
+		return;
+
+	Target = new class'CoopTurretTarget';
+	Target.Init(WeaponClass);
+	TurretTargets[TurretTargets.Length] = Target;
+	Log("CoopGame: turret target hook " $ WeaponClass);
 }
 
 function AddActionForward(class<ScriptedAction> ActionClass)
@@ -301,6 +335,25 @@ simulated function bool ActivateItemHasRequiredInventory(Pawn P)
 	AmmoType = Ammunition(P.FindInventoryType(Item.AmmunitionRequired));
 
 	return AmmoType != None && AmmoType.AmmoAmount > 0;
+}
+
+simulated function float ActivateItemDefaultDuration()
+{
+	local ActivateItem Item;
+	local Pawn User;
+
+	Item = ActivateItem(DefaultDurationOverride.CurrentSelf);
+	if(Item.User != None)
+		User = Item.User.Pawn;
+	return class'CoopBalance'.static.SetupDuration(User, Item, Item.DefaultDuration());
+}
+
+function float DC15AmmoUseCharge(float Amount)
+{
+	local DC15Ammo A;
+
+	A = DC15Ammo(DC15UseChargeOverride.CurrentSelf);
+	return A.UseCharge(class'CoopBalance'.static.ChargeUse(Pawn(A.Owner), Amount));
 }
 
 function string RedirectMenuClass(string MenuClassName)
@@ -1051,38 +1104,17 @@ simulated function string PawnHudNickname()
 }
 
 /*
- * How a hologram is seen: SquadMarker.UpdateIcons, called every frame for the player's TargetMarker (CTPlayer.PlayerTick), shows it when
- * the marker is of use to that player; the render pass (Engine.dll, the hologram shader near 0x10564340) hides it again, alpha 0 and
- * bHidden, as soon as it is neither looked at nor active. On a client the use is always "irrelevant" (ASquadMarker::GetMarkerUsability
- * needs the viewer to lead a squad), and this hook kept the client's own calls out entirely. On a client the server's decision for that
- * client (CoopGame.SyncMarkerVisibility) now takes the place of the use. See also CoopPlayer.SelectTargetType for the TargetMarker.
+ * Clients use the engine's own item icons and never the SquadMarker human hologram pass. The server still owns marker
+ * availability for logic and tests. On the host, ShowIcons keeps its original behavior.
  */
 simulated function SquadMarkerShowIcons(bool Show, int Start, int Stop)
 {
 	local SquadMarker M;
-	local CoopPlayer PC;
-	local int i;
 
 	M = SquadMarker(ShowIconsOverride.CurrentSelf);
 
 	if(M.Role == ROLE_Authority)
-	{
 		M.ShowIcons(Show, Start, Stop);
-		return;
-	}
-
-	PC = CoopPlayer(M.Level.GetLocalPlayerController());
-
-	if(PC == None || !PC.IsMarkerShown(M))
-		return;
-
-	// SquadMarker.ShowIcons itself, without the icons a client's copy doesn't have: it warned every frame for each of them (8000 lines in
-	// the client's log of the user's act 2 game)
-	for(i = Start; i < Stop && i < ArrayCount(M.Participants); ++i)
-	{
-		if(M.Participants[i].IconActor != None)
-			M.Participants[i].IconActor.bHidden = false;
-	}
 }
 
 simulated function LaserWeaponDestroyed()
@@ -1173,3 +1205,20 @@ function bool CriticalMessageInitActionFor(ScriptedController C)
 	return bResult;
 }
 
+
+
+simulated function ProxyPostNetworkReceive()
+{
+	local Actor A;
+	local CoopPlayer CP;
+
+	A = Actor(ProxyNetworkOverride.CurrentSelf);
+	if(A == None)
+		return;
+	A.PostNetworkReceive();
+	if(A.Level.NetMode != NM_Client || Pawn(A) == None)
+		return;
+	CP = CoopPlayer(A.Level.GetLocalPlayerController());
+	if(CP != None)
+		CP.ProxyNetworkReceived(Pawn(A));
+}

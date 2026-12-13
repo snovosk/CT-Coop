@@ -20,7 +20,7 @@ The mod is built on [SWRC-Modding/CT](https://github.com/SWRC-Modding/CT), the c
   with the patch. Every player needs the same version of the game.
 - **Windows 10 or 11** (32 or 64 bit). Nothing else has to be installed: no Visual C++ runtime, no .NET. Linux/Steam Deck with
   Proton isn't tested.
-- **The same co-op archive for every player.** The version is shown in the menu title (`MOD 0.8`) and at the start of the log.
+- **The same co-op archive for every player.** The version is shown in the menu title (`MOD 0.89`) and at the start of the log.
 - **A connection between the host and the clients:** the same local network, or the same VPN network (ZeroTier, Radmin VPN,
   Hamachi), or ports **7777 and 11138 (TCP and UDP)** forwarded on the host's router. The host allows `CT.exe` in the Windows firewall (the mod asks
   for it on the first start).
@@ -84,7 +84,7 @@ then fails and the game closes with "CreateDevice failed (D3DERR_DEVICELOST)".
   through that member's eyes (controls are locked), and takes control once it ends. The host remembers who plays whom (by IP
   address and name), so on the following levels each client starts as their squad member right away. Clients without a squad
   member play extra commandos in white armor.
-- **The host commands the squad.** Orders that have to be carried out by a squad member played by a client (demolition — 62,
+- **The host commands the squad.** F/Use on an enemy marks the squad's priority target. Every client gets the native `TARGET HEALTH` bar for that target, including while looking elsewhere, until the host clears it or the target dies. Clients do not become squad leaders. Orders that have to be carried out by a squad member played by a client (demolition — 62,
   hacking — 40) can't be given by the host: the client does it themselves ("Use" on the marker). If a client plays Sev (07),
   they get the hint "Take the sniper position" when the sniper marker appears and have to go to the sniper crate.
 - **Door breach** (from GEO_01C on): the host gives the order as usual, every client playing a squad member gets the message
@@ -93,13 +93,8 @@ then fails and the game closes with "CreateDevice failed (D3DERR_DEVICELOST)".
   scene doesn't go on.
 - **Start of a level:** after a level change the game is paused until every player of the last level is back (up to 60
   seconds), so nobody misses the intro scene.
-- **When a client goes down:** another player can revive them (walk up and hold "Use", like with a squad member).
-  If nobody does so within 45 seconds or the client dies, they respawn next to the host after 5 seconds. Until then the camera
-  shows another player from behind.
-- **When the host goes down:** the squad revives the host, as in single player. If the host and the whole squad are down but a
-  client is still up, the game waits up to 60 seconds for the client to revive the host (message "The host is down!"). If nobody
-  does or the host dies, the current part restarts for everybody (the "load checkpoint" option in the death menu does the same).
-  Clients stay connected.
+- **Thirty seconds to rescue any Delta:** another player or an AI squad member can revive a downed fighter. The bleed-out timer pauses while a revive is actually in progress and resumes with the same remaining time. While down, F4 calls AI help; if several players call, the latest request takes priority.
+- **No automatic respawn:** if rescue fails or a fighter dies outright, their body remains as a physical ragdoll. A large red squad-loss message appears for everybody, then the game loads the last reached checkpoint (or restarts the current part). A hopeless full-squad knockdown restarts without making everybody wait 30 seconds. Named members return to AI if their player disconnects.
 - **Lost connection / host crash:** after about 15 seconds the client shows the `CO-OP: RECONNECTING` screen and tries to
   reconnect for about a minute (`RETRY NOW` tries at once, `BACK` returns to the menu).
 - **Level changes:** everybody follows the host automatically.
@@ -178,6 +173,10 @@ The lobby shows the host's addresses on screen. `LAN / VPN IP` works as it is on
 
 After playing, close the game and run `Collect-Logs.bat` in `GameData`. It packs the logs of the game and the tunnel into `CoopLogs-<date>.zip` and shows the file; the names of the computer and the user, Steam IDs and IP addresses are masked.
 
+### Network diagnostics
+
+The 0.89 diagnostic build always logs RTT, jitter, packet gaps and host/client pawn movement and animation snapshots (`CoopNet:` and `CoopNetAnim:`). No setting is needed. It does not change the networking model or upload anything. Play one short run and send the log archive from each PC.
+
 ## Helping with tests
 
 Everything that happens in a co-op game is written to `GameData\System\CT.log` (the file is replaced on the next start of the
@@ -189,7 +188,7 @@ game, so copy it right after playing). Please send with a report:
   from the host and from the client at the same place).
 
 The first lines of the log contain what's needed to tell problems of the computer from problems of the mod: the mod's version
-(`ModCoop version 0.8`), Windows, processor, memory, graphics card, the resolution of the desktop, the game's exe and the
+(`ModCoop version 0.89`), Windows, processor, memory, graphics card, the resolution of the desktop, the game's exe and the
 wrappers next to it (`ModCoop: System: ...`). There is no personal data in it besides the names of the computer and of the
 Windows user, which the engine itself writes (`Init: Computer`, `Init: User`); remove them if you like.
 
@@ -198,7 +197,7 @@ Windows user, which the engine itself writes (`Init: Computer`, `Init: User`); r
 | Problem | Solution |
 |---|---|
 | The client can't connect: `NO ANSWER FROM THE HOST` or an empty checkered room | The host doesn't answer. Check in this order: **1)** the host has started the server (their `CT.log` contains the line `TcpNetDriver on port 7777`); **2)** the firewall was allowed on the host PC at the first start (if you answered "No", delete `GameData\Save\ModCoopFirewall.done` and start the game again); **3)** you connect to the host's IP address **in ZeroTier** (shown in the host's ZeroTier client under "Managed IPs"), not to their home IP address; **4)** both PCs are in the same ZeroTier network and marked `Auth` on my.zerotier.com; **5)** zapret, antivirus software or another VPN — turn them off for a moment and try again. The checkered room is a placeholder map the game shows while it waits for the connection; your textures are fine. |
-| The host's log shows `Login request`/`Login from ...`, but the client is dropped right away (the client's log shows `Welcomed by server`, then `Close`) | **You have different versions of the mod.** Every build of the mod is unique, and the engine silently drops the connection if the files don't match. Both players must extract **the same archive** (the version is shown in the menu title, e.g. `CO-OP CAMPAIGN: JOIN (MOD 0.8)`, and at the start of the log: `ModCoop version 0.8`). The host writes `ModCoop version mismatch` with both versions to its log. Versions before 0.4 were called 1.x (release 0.3 shows `MOD 1.3` in the menu). |
+| The host's log shows `Login request`/`Login from ...`, but the client is dropped right away (the client's log shows `Welcomed by server`, then `Close`) | **You have different versions of the mod.** Every build of the mod is unique, and the engine silently drops the connection if the files don't match. Both players must extract **the same archive** (the version is shown in the menu title, e.g. `CO-OP CAMPAIGN: JOIN (MOD 0.89)`, and at the start of the log: `ModCoop version 0.89`). The host writes `ModCoop version mismatch` with both versions to its log. Versions before 0.4 were called 1.x (release 0.3 shows `MOD 1.3` in the menu). |
 | zapret (zapret-discord-youtube) | By itself it doesn't affect ZeroTier addresses `10.x.x.x`, `172.16–31.x.x` or the local network: they are in its `ipset-exclude.txt`. But with **Game Filter** enabled it intercepts all UDP ports 1024–65535, so for Radmin (`26.x.x.x`), Hamachi (`25.x.x.x`) or if you changed the lists, turn Game Filter off (service.bat → option 4) or add the host's address to `lists\ipset-exclude-user.txt`. |
 | Connected, but dropped right away with "SERVER CONTENT ... IS NOT PRESENT" | The client has a different version of the mod or no mod at all. Install the same archive as the host. |
 | "YOUR CD KEY IS INVALID OR IN USE" | Since 0.57 the host doesn't check the CD keys of clients. If you see this message, the host has an old version of the mod. |
